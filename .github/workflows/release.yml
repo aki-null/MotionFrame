@@ -62,7 +62,8 @@ jobs:
 
   build-macos:
     name: build-macos (universal)
-    runs-on: macos-26
+    # GitHub often has no free arm64 macOS runner. The Intel one builds both targets.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
