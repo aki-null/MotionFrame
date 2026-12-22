@@ -10,7 +10,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.97.1"
 license = "GPL-3.0-only"
 
 [workspace.lints.rust]
@@ -28,6 +28,8 @@ module_name_repetitions = "allow"
 # in tests/flow_parity.rs and tests/pipeline_parity.rs). Switching to `mul_add`
 # would change rounding. Leave the explicit form.
 suboptimal_flops = "allow"
+# Same reason: `f32::midpoint` is not guaranteed to round like `(a + b) * 0.5`.
+manual_midpoint = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"

@@ -82,7 +82,7 @@ fn load_and_prepare(frame_num: u32) -> ImageF32 {
 /// matching `cv2.cvtColor(img, COLOR_RGB2GRAY)` which outputs uint8.
 fn rgba_to_gray_f32(img: &motionframe_engine::pipeline::ImageRgba8) -> ImageF32 {
     let mut result = ImageF32::zeros(img.width, img.height);
-    for (i, chunk) in img.data.chunks_exact(4).enumerate() {
+    for (i, chunk) in img.data.as_chunks::<4>().0.iter().enumerate() {
         let r = u32::from(chunk[0]);
         let g = u32::from(chunk[1]);
         let b = u32::from(chunk[2]);
@@ -214,8 +214,7 @@ fn diagnose_pair_10_11() {
     // Print flow statistics
     let mut max_ref_mag = 0.0f32;
     let mut sum_ref_mag = 0.0f64;
-    for i in 0..actual.data.len() {
-        let [ex, ey] = expected.data[i];
+    for &[ex, ey] in &expected.data {
         let mag = ex.hypot(ey);
         sum_ref_mag += f64::from(mag);
         if mag > max_ref_mag {

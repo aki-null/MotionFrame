@@ -190,9 +190,7 @@ mod tests {
     fn upsample_flow_doubles_size_and_values() {
         let mut flow = Flow::zeros(4, 4);
         // Set a uniform flow of (1.0, 0.5)
-        for v in &mut flow.data {
-            *v = [1.0, 0.5];
-        }
+        flow.data.fill([1.0, 0.5]);
         let up = upsample_flow(&flow, 8, 8, 2.0);
         assert_eq!(up.width, 8);
         assert_eq!(up.height, 8);

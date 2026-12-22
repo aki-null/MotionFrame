@@ -2,7 +2,7 @@
 name = "motionframe-ui"
 version = "2.1.0"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.97.1"
 description = "MotionFrame egui widget toolkit: options panel, tabs, playback, output"
 license = "GPL-3.0-only"
 publish = false

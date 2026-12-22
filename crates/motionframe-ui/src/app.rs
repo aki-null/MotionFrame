@@ -626,7 +626,7 @@ impl<P: Platform> MotionFrameApp<P> {
 
                 if matches!(self.state, AppState::Empty) {
                     egui::Frame::NONE
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(128)))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(128)))
                         .outer_margin(egui::Margin {
                             left: 0,
                             right: 0,
@@ -943,7 +943,7 @@ impl<P: Platform> MotionFrameApp<P> {
             ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
 
         let uniforms = preview_pipeline::Uniforms {
-            atlas_grid: [opts.atlas_dims.0, opts.atlas_dims.1],
+            atlas_grid: opts.atlas_dims.into(),
             frame_count: self.playback.frame_count,
             motion_strength: self.playback.strength(),
             time: self.playback.time,

@@ -192,7 +192,7 @@ mod tests {
         let tile_h = 1u32;
         let mut input = ImageRgba8::zeros(atlas_w * tile_w, atlas_h * tile_h);
 
-        for pixel in input.data.chunks_exact_mut(4) {
+        for pixel in input.data.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[127, 127, 0, 255]);
         }
 

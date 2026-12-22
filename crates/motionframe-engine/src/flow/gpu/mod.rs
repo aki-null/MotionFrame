@@ -1157,7 +1157,7 @@ mod tests {
             segment_frames(&pairs, 8),
             vec![vec![0, 1, 2, 3, 4, 5], vec![9, 0, 0]]
         );
-        assert!(segment_frames(&[], 8).is_empty());
+        assert_eq!(segment_frames(&[], 8), Vec::<Vec<usize>>::new());
     }
 
     #[test]

@@ -18,11 +18,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-04-15
+          toolchain: nightly-2026-07-20
           components: rust-src
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2

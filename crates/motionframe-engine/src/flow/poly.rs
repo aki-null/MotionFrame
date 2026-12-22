@@ -416,9 +416,7 @@ mod tests {
     fn poly_expansion_constant_image_zero_linear() {
         // A constant image should have zero linear and quadratic terms
         let mut img = ImageF32::zeros(32, 32);
-        for v in &mut img.data {
-            *v = 42.0;
-        }
+        img.data.fill(42.0);
         let poly = poly_expansion(&img, 5, 1.5);
         // Check interior pixel (far from borders)
         let idx = 16 * 32 + 16;

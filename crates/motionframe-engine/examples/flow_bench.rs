@@ -135,7 +135,9 @@ fn load_frames(dir: &std::path::Path) -> (Vec<ImageRgba8>, std::sync::Arc<[Image
                 height: p.height,
                 data: p
                     .data
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| {
                         0.299 * f32::from(c[0]) + 0.587 * f32::from(c[1]) + 0.114 * f32::from(c[2])
                     })

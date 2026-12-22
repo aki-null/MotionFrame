@@ -450,9 +450,7 @@ mod tests {
     #[test]
     fn smooth_binomial5_constant_image_unchanged() {
         let mut img = ImageF32::zeros(10, 10);
-        for v in &mut img.data {
-            *v = 5.0;
-        }
+        img.data.fill(5.0);
         let smoothed = smooth_binomial5(&img);
         // Interior pixels should be exactly 5.0 (kernel sums to 1 for interior)
         let val = smoothed.data[5 * 10 + 5];
