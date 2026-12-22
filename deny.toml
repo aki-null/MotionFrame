@@ -7,6 +7,8 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# The default reports unsound advisories only for direct dependencies.
+unsound = "all"
 ignore = []
 
 [licenses]

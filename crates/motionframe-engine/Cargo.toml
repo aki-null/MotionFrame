@@ -24,10 +24,10 @@ wide        = "=1.4.0"
 thiserror   = "=2.0.18"
 rayon       = "=1.12.0"
 log         = "=0.4.29"
-wgpu        = { version = "=29.0.3", optional = true }
+wgpu        = { version = "=29.0.4", optional = true }
 bytemuck    = { version = "=1.25.0", features = ["derive"], optional = true }
-egui        = { version = "=0.34.2", optional = true }
-egui-wgpu   = { version = "=0.34.2", optional = true }
+egui        = { version = "=0.34.3", optional = true }
+egui-wgpu   = { version = "=0.34.3", optional = true }
 
 # GPU flow in the browser asks WebGPU directly whether its adapter is the
 # fallback one, which wgpu does not expose.
@@ -42,7 +42,7 @@ workspace = true
 [dev-dependencies]
 criterion    = "=0.8.2"
 flate2       = "=1.1.9"
-naga         = { version = "=29.0.3", features = ["wgsl-in"] }
+naga         = { version = "=29.0.4", features = ["wgsl-in"] }
 pollster     = "=0.4.0"
 env_logger   = "=0.11.10"
 
