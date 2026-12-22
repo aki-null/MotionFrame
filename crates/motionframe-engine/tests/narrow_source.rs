@@ -6,6 +6,7 @@
 //! on ordinary decoded input. The threshold tracks `winsize`, so raising the
 //! pipeline's window widened the affected range from 7 px to 15 px.
 
+use motionframe_engine::flow::FlowEngine;
 use motionframe_engine::io::InMemoryFrames;
 use motionframe_engine::pipeline::run::run_pipeline;
 use motionframe_engine::pipeline::{FarnebackParams, GenerateOptions, ImageRgba8, Progress};
@@ -47,7 +48,13 @@ fn narrow_sources_do_not_panic() {
                 },
                 ..GenerateOptions::default()
             };
-            let result = run_pipeline(&src, &opts, &|_: Progress| {}, &|| false);
+            let result = pollster::block_on(run_pipeline(
+                &src,
+                &opts,
+                &FlowEngine::Cpu,
+                &|_: Progress| {},
+                &std::sync::Arc::default(),
+            ));
             assert!(
                 result.is_ok(),
                 "width {w} winsize {winsize} failed: {:?}",

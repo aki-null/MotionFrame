@@ -6,7 +6,7 @@ use motionframe_engine::pipeline::run::predict_resize_height;
 use motionframe_engine::pipeline::{GenerateOptions, Interpolation, MotionVectorEncoding};
 
 use crate::cli::config::{
-    CliConfig, LayoutMode, MotionVectorEncodingArg, ProgressMode, ResizeAlgorithmArg,
+    CliConfig, FlowEngineArg, LayoutMode, MotionVectorEncodingArg, ProgressMode, ResizeAlgorithmArg,
 };
 use crate::cli::CliError;
 
@@ -38,6 +38,7 @@ pub struct ConvertJob {
     pub progress: ProgressMode,
     pub options: GenerateOptions,
     pub requested_output_count: Option<u32>,
+    pub flow_engine: FlowEngineArg,
 }
 
 impl ConvertJob {
@@ -129,6 +130,7 @@ impl ConvertJob {
             progress: cfg.progress.unwrap_or(ProgressMode::Auto),
             options,
             requested_output_count: cfg.output_count,
+            flow_engine: cfg.flow_engine.unwrap_or(FlowEngineArg::Auto),
         })
     }
 

@@ -31,19 +31,27 @@ pub fn compute_num_levels(width: u32, height: u32, levels: u32, pyr_scale: f32) 
     k
 }
 
-/// Build a blurred + resized image for a specific pyramid level.
+/// Target size and blur kernel for one pyramid level.
 ///
 /// Matches `OpenCV`'s non-fastPyramids path:
 ///   `GaussianBlur(original, sigma=(1/scale-1)*0.5, ksize=...)`
 ///   `resize(blurred, target_size, INTER_LINEAR)`
 ///
+/// Shared by the CPU path and the GPU path so both blur with the same kernel.
+pub(crate) struct LevelSpec {
+    pub width: u32,
+    pub height: u32,
+    /// Normalized 1D Gaussian, applied separably to the full-resolution image.
+    pub kernel: Vec<f64>,
+}
+
 /// Based on `OpenCV`'s optflowgf.cpp: blur-then-resize in `calcOpticalFlowFarneback`
 // allow(cast_possible_wrap): target dimensions from scale < original, always < i32::MAX
 #[allow(clippy::cast_possible_wrap)]
-pub fn build_level_image(img: &ImageF32, level_k: u32, pyr_scale: f32) -> ImageF32 {
+pub(crate) fn level_spec(width: u32, height: u32, level_k: u32, pyr_scale: f32) -> LevelSpec {
     let scale = f64::from(pyr_scale).powi(level_k as i32);
-    let target_w = (f64::from(img.width) * scale).round() as u32;
-    let target_h = (f64::from(img.height) * scale).round() as u32;
+    let target_w = (f64::from(width) * scale).round() as u32;
+    let target_h = (f64::from(height) * scale).round() as u32;
 
     // Compute sigma and kernel size matching OpenCV
     let sigma = ((1.0 / scale) - 1.0) * 0.5;
@@ -60,14 +68,25 @@ pub fn build_level_image(img: &ImageF32, level_k: u32, pyr_scale: f32) -> ImageF
         sigma
     };
 
+    LevelSpec {
+        width: target_w,
+        height: target_h,
+        kernel: make_gaussian_kernel(smooth_sz, effective_sigma),
+    }
+}
+
+/// Build a blurred + resized image for a specific pyramid level (see [`LevelSpec`]).
+pub fn build_level_image(img: &ImageF32, level_k: u32, pyr_scale: f32) -> ImageF32 {
+    let spec = level_spec(img.width, img.height, level_k, pyr_scale);
+
     // Apply Gaussian blur to original image
-    let blurred = gaussian_blur_separable(img, smooth_sz, effective_sigma);
+    let blurred = gaussian_blur_separable(img, &spec.kernel);
 
     // Resize to target dimensions
-    if target_w == img.width && target_h == img.height {
+    if spec.width == img.width && spec.height == img.height {
         blurred
     } else {
-        resize_bilinear(&blurred, target_w, target_h)
+        resize_bilinear(&blurred, spec.width, spec.height)
     }
 }
 
@@ -75,8 +94,8 @@ pub fn build_level_image(img: &ImageF32, level_k: u32, pyr_scale: f32) -> ImageF
 /// Based on `OpenCV`'s `GaussianBlur` (default `borderType` = `BORDER_REFLECT_101`)
 // allow(cast_possible_wrap): kernel half-size used as offset, always small
 #[allow(clippy::cast_possible_wrap)]
-fn gaussian_blur_separable(img: &ImageF32, ksize: usize, sigma: f64) -> ImageF32 {
-    let kernel = make_gaussian_kernel(ksize, sigma);
+fn gaussian_blur_separable(img: &ImageF32, kernel: &[f64]) -> ImageF32 {
+    let ksize = kernel.len();
     let w = img.width as usize;
     let h = img.height as usize;
     let half = (ksize / 2) as i32;

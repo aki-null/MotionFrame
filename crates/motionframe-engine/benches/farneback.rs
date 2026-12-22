@@ -78,6 +78,7 @@ fn bench_farneback_400_pipeline_tuned(c: &mut Criterion) {
 }
 
 fn bench_pipeline_e2e(c: &mut Criterion) {
+    use motionframe_engine::flow::FlowEngine;
     use motionframe_engine::io::InMemoryFrames;
     use motionframe_engine::pipeline::run::run_pipeline;
     use motionframe_engine::pipeline::{GenerateOptions, ImageRgba8};
@@ -117,10 +118,19 @@ fn bench_pipeline_e2e(c: &mut Criterion) {
 
     let source = InMemoryFrames::new(frames).unwrap();
     let progress_fn = |_p: motionframe_engine::pipeline::Progress| {};
-    let cancel_fn = || false;
+    let cancel = std::sync::Arc::default();
 
     c.bench_function("pipeline e2e 32×128×128 skip2", |b| {
-        b.iter(|| run_pipeline(&source, &opts, &progress_fn, &cancel_fn).unwrap());
+        b.iter(|| {
+            pollster::block_on(run_pipeline(
+                &source,
+                &opts,
+                &FlowEngine::Cpu,
+                &progress_fn,
+                &cancel,
+            ))
+            .unwrap()
+        });
     });
 }
 

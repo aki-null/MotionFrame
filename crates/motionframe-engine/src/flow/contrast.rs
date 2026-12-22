@@ -38,6 +38,7 @@
 use crate::flow::poly::poly_expansion;
 use crate::flow::pyramid::build_level_image;
 use crate::flow::update::{build_gaussian_1d, FLOW_REGULARIZATION};
+use crate::fma::mul_add;
 use crate::pipeline::{FarnebackParams, ImageF32};
 use rayon::prelude::*;
 
@@ -49,10 +50,11 @@ const SAMPLE_FRAMES: usize = 8;
 /// Target number of determinant SAMPLES kept per frame; the spatial stride is
 /// derived from it.
 ///
-/// This bounds the size of the collected distribution, NOT the work: the
-/// expansion and the three smoothing passes still run over every pixel, because
-/// the determinant is only meaningful after the same window averaging the solve
-/// applies. Per-frame cost therefore scales with source area.
+/// This bounds the size of the collected distribution, not all of the work:
+/// the expansion still runs over every pixel, because the determinant is only
+/// meaningful after the same window averaging the solve applies. Smoothing
+/// runs only where the samples read it. Per-frame cost therefore still scales
+/// with source area.
 const SAMPLES_PER_FRAME: usize = 65_536;
 
 /// Scratch-memory budget for the concurrent part of the measurement, in bytes.
@@ -65,9 +67,10 @@ const SAMPLES_PER_FRAME: usize = 65_536;
 const SCRATCH_BUDGET_BYTES: usize = 256 << 20;
 
 /// Peak scratch bytes per pixel held by one in-flight `frame_determinants`:
-/// the level image, three product buffers, three smoothed outputs, and one
-/// transient row buffer inside the separable pass.
-const SCRATCH_BYTES_PER_PX: usize = 4 * 8;
+/// nine f32 buffers. The peak comes twice, inside `poly_expansion` (the level
+/// image, three row-pass buffers, the 5-channel expansion) and while the
+/// products are built (the level image, the expansion, three products).
+const SCRATCH_BYTES_PER_PX: usize = 4 * 9;
 
 /// How many sampled frames to measure concurrently for a given frame size.
 fn concurrent_frames(pixels: usize) -> usize {
@@ -228,12 +231,12 @@ fn frame_determinants(gray: &ImageF32, params: &FarnebackParams) -> Vec<f32> {
         let a = r4;
         let b = r6 * 0.5;
         let c = r5;
-        c0[i] = a.mul_add(a, b * b);
-        c1[i] = b.mul_add(a, b * c);
-        c2[i] = b.mul_add(b, c * c);
+        c0[i] = mul_add(a, a, b * b);
+        c1[i] = mul_add(b, a, b * c);
+        c2[i] = mul_add(b, b, c * c);
     }
     // Largest buffer here at 20 B/px, and nothing below reads it. Release it
-    // before allocating the three smoothing outputs to hold peak down.
+    // before allocating the smoothing buffers to hold peak down.
     drop(poly);
 
     let kernel = if params.use_gaussian {
@@ -247,26 +250,57 @@ fn frame_determinants(gray: &ImageF32, params: &FarnebackParams) -> Vec<f32> {
         1.0 / (params.winsize.max(1) * params.winsize.max(1)) as f32
     };
 
-    let g11 = smooth_separable(&c0, w, h, &kernel);
-    let g12 = smooth_separable(&c1, w, h, &kernel);
-    let g22 = smooth_separable(&c2, w, h, &kernel);
-
     // Flat cost regardless of resolution: stride so ~SAMPLES_PER_FRAME pixels
     // are visited. Border attenuation (`compute_border_weight`) is skipped —
     // it touches a 5 px rim, far too small to move a quartile.
     let stride = ((n as f64 / SAMPLES_PER_FRAME as f64).sqrt().ceil() as usize).max(1);
 
+    // Separable smoothing with `BORDER_REPLICATE`, matching the averaging in
+    // `update_flow_with_workspace`, evaluated only where the sampler reads:
+    // the horizontal pass at the sampled columns of every row, the vertical
+    // pass at the sampled pixels. Each sample takes the same taps in the same
+    // order as a full pass, so it gets the same bits. `saturating_sub` then
+    // `min` is the clamp of the tap offset `x + j - half`.
+    let half = kernel.len() / 2;
+    let last_x = w - 1;
+    let last_y = h - 1;
+    let cols: Vec<usize> = (0..w).step_by(stride).collect();
+    let nc = cols.len();
+    let horizontal = |src: &[f32]| -> Vec<f32> {
+        let mut out = Vec::with_capacity(h * nc);
+        for row in src.chunks_exact(w) {
+            for &x in &cols {
+                let mut acc = 0.0f32;
+                for (j, kv) in kernel.iter().enumerate() {
+                    acc = mul_add(row[(x + j).saturating_sub(half).min(last_x)], *kv, acc);
+                }
+                out.push(acc);
+            }
+        }
+        out
+    };
+    let h11 = horizontal(&c0);
+    let h12 = horizontal(&c1);
+    let h22 = horizontal(&c2);
+    let vertical = |tmp: &[f32], y: usize, ci: usize| -> f32 {
+        let mut acc = 0.0f32;
+        for (j, kv) in kernel.iter().enumerate() {
+            let ny = (y + j).saturating_sub(half).min(last_y);
+            acc = mul_add(tmp[ny * nc + ci], *kv, acc);
+        }
+        acc
+    };
+
     let mut out = Vec::with_capacity(SAMPLES_PER_FRAME);
     for y in (0..h).step_by(stride) {
-        for x in (0..w).step_by(stride) {
-            let i = y * w + x;
-            if gray.data[i] < COVERED_MIN {
+        for (ci, &x) in cols.iter().enumerate() {
+            if gray.data[y * w + x] < COVERED_MIN {
                 continue;
             }
-            let a = g11[i] * scale;
-            let b = g12[i] * scale;
-            let c = g22[i] * scale;
-            let det = a.mul_add(c, -(b * b));
+            let a = vertical(&h11, y, ci) * scale;
+            let b = vertical(&h12, y, ci) * scale;
+            let c = vertical(&h22, y, ci) * scale;
+            let det = mul_add(a, c, -(b * b));
             // Drop non-positive determinants instead of clamping them to zero.
             // A flat neighborhood gives exactly 0 and a near-rank-1 one gives a
             // small negative from f32 cancellation; both mean "no structure to
@@ -275,43 +309,6 @@ fn frame_determinants(gray: &ImageF32, params: &FarnebackParams) -> Vec<f32> {
             if det > 0.0 {
                 out.push(det);
             }
-        }
-    }
-    out
-}
-
-/// Separable convolution with `BORDER_REPLICATE`, matching the averaging in
-/// `update_flow_with_workspace`.
-fn smooth_separable(src: &[f32], w: usize, h: usize, kernel: &[f32]) -> Vec<f32> {
-    // `saturating_sub` then `min` is the BORDER_REPLICATE clamp of the tap
-    // offset `x + j - half`, expressed without signed casts: undershoot pins to
-    // column 0, overshoot pins to the last column.
-    let half = kernel.len() / 2;
-    let last_x = w.saturating_sub(1);
-    let last_y = h.saturating_sub(1);
-
-    let mut tmp = vec![0.0f32; w * h];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut acc = 0.0f32;
-            for (j, kv) in kernel.iter().enumerate() {
-                let nx = (x + j).saturating_sub(half).min(last_x);
-                acc = src[row + nx].mul_add(*kv, acc);
-            }
-            tmp[row + x] = acc;
-        }
-    }
-
-    let mut out = vec![0.0f32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = 0.0f32;
-            for (j, kv) in kernel.iter().enumerate() {
-                let ny = (y + j).saturating_sub(half).min(last_y);
-                acc = tmp[ny * w + x].mul_add(*kv, acc);
-            }
-            out[y * w + x] = acc;
         }
     }
     out
@@ -337,6 +334,182 @@ mod tests {
             }
         }
         img
+    }
+
+    /// `frame_determinants` as it was before it smoothed only the sampled
+    /// pixels: three full separable passes, then the same sampling. Kept as
+    /// the oracle the sampled version must match bit for bit.
+    #[allow(clippy::many_single_char_names)]
+    fn reference_determinants(gray: &ImageF32, params: &FarnebackParams) -> Vec<f32> {
+        // Same image `farneback` feeds to the expansion at k=0: pyr_scale⁰ = 1, so
+        // this blurs without resizing and dimensions stay aligned with `gray`.
+        let level = build_level_image(gray, 0, params.pyr_scale);
+        let poly = poly_expansion(&level, params.poly_n, params.poly_sigma);
+
+        let w = level.width as usize;
+        let h = level.height as usize;
+        let n = w * h;
+        if n == 0 {
+            return Vec::new();
+        }
+
+        // Mirrors `update::build_matrices_parallel` with flow = 0 and poly1 ==
+        // poly2. Using one frame's expansion for both is the standard
+        // approximation: consecutive flipbook frames share their local structure,
+        // which is the only property this statistic reads.
+        let mut c0 = vec![0.0f32; n];
+        let mut c1 = vec![0.0f32; n];
+        let mut c2 = vec![0.0f32; n];
+        for i in 0..n {
+            let [r4, r6, r5, _, _] = poly.data[i];
+            let a = r4;
+            let b = r6 * 0.5;
+            let c = r5;
+            c0[i] = a.mul_add(a, b * b);
+            c1[i] = b.mul_add(a, b * c);
+            c2[i] = b.mul_add(b, c * c);
+        }
+        // Largest buffer here at 20 B/px, and nothing below reads it. Release it
+        // before allocating the three smoothing outputs to hold peak down.
+        drop(poly);
+
+        let kernel = if params.use_gaussian {
+            build_gaussian_1d(params.winsize)
+        } else {
+            vec![1.0f32; params.winsize.max(1) as usize]
+        };
+        let scale = if params.use_gaussian {
+            1.0
+        } else {
+            1.0 / (params.winsize.max(1) * params.winsize.max(1)) as f32
+        };
+
+        let g11 = smooth_separable(&c0, w, h, &kernel);
+        let g12 = smooth_separable(&c1, w, h, &kernel);
+        let g22 = smooth_separable(&c2, w, h, &kernel);
+
+        // Flat cost regardless of resolution: stride so ~SAMPLES_PER_FRAME pixels
+        // are visited. Border attenuation (`compute_border_weight`) is skipped —
+        // it touches a 5 px rim, far too small to move a quartile.
+        let stride = ((n as f64 / SAMPLES_PER_FRAME as f64).sqrt().ceil() as usize).max(1);
+
+        let mut out = Vec::with_capacity(SAMPLES_PER_FRAME);
+        for y in (0..h).step_by(stride) {
+            for x in (0..w).step_by(stride) {
+                let i = y * w + x;
+                if gray.data[i] < COVERED_MIN {
+                    continue;
+                }
+                let a = g11[i] * scale;
+                let b = g12[i] * scale;
+                let c = g22[i] * scale;
+                let det = a.mul_add(c, -(b * b));
+                // Drop non-positive determinants instead of clamping them to zero.
+                // A flat neighborhood gives exactly 0 and a near-rank-1 one gives a
+                // small negative from f32 cancellation; both mean "no structure to
+                // scale up", and keeping them would let solid regions dominate the
+                // quartile. See `analysis_gain`.
+                if det > 0.0 {
+                    out.push(det);
+                }
+            }
+        }
+        out
+    }
+
+    /// Separable convolution with `BORDER_REPLICATE`, matching the averaging in
+    /// `update_flow_with_workspace`.
+    fn smooth_separable(src: &[f32], w: usize, h: usize, kernel: &[f32]) -> Vec<f32> {
+        // `saturating_sub` then `min` is the BORDER_REPLICATE clamp of the tap
+        // offset `x + j - half`, expressed without signed casts: undershoot pins to
+        // column 0, overshoot pins to the last column.
+        let half = kernel.len() / 2;
+        let last_x = w.saturating_sub(1);
+        let last_y = h.saturating_sub(1);
+
+        let mut tmp = vec![0.0f32; w * h];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = 0.0f32;
+                for (j, kv) in kernel.iter().enumerate() {
+                    let nx = (x + j).saturating_sub(half).min(last_x);
+                    acc = src[row + nx].mul_add(*kv, acc);
+                }
+                tmp[row + x] = acc;
+            }
+        }
+
+        let mut out = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = 0.0f32;
+                for (j, kv) in kernel.iter().enumerate() {
+                    let ny = (y + j).saturating_sub(half).min(last_y);
+                    acc = tmp[ny * w + x].mul_add(*kv, acc);
+                }
+                out[y * w + x] = acc;
+            }
+        }
+        out
+    }
+
+    fn assert_matches_reference(gray: &ImageF32, params: &FarnebackParams, label: &str) {
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let got = bits(frame_determinants(gray, params));
+        let want = bits(reference_determinants(gray, params));
+        assert_eq!(got.len(), want.len(), "{label}: sample count");
+        assert!(got == want, "{label}: determinants differ");
+    }
+
+    fn box_params() -> FarnebackParams {
+        FarnebackParams {
+            use_gaussian: false,
+            winsize: 10,
+            ..FarnebackParams::pipeline_tuned()
+        }
+    }
+
+    #[test]
+    fn sampled_smoothing_matches_full_smoothing() {
+        // Strides 1, 2 and 3, extents the stride does not divide, frames
+        // narrower than the window, and a transparent band for COVERED_MIN.
+        let sizes = [(96, 96), (301, 257), (700, 610), (2, 9), (1, 40), (40, 1)];
+        let params = [
+            ("default", FarnebackParams::default()),
+            ("pipeline", FarnebackParams::pipeline_tuned()),
+            ("box", box_params()),
+        ];
+        for (w, h) in sizes {
+            for amplitude in [0.35, 20.0] {
+                let mut gray = textured(w, h, amplitude);
+                let band = gray.data.len() / 5;
+                gray.data[..band].fill(0.0);
+                for (name, p) in &params {
+                    let label = format!("{name} {w}x{h} amplitude {amplitude}");
+                    assert_matches_reference(&gray, p, &label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_smoothing_matches_full_smoothing_on_fixture() {
+        // 400x400 frames sample at stride 2.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/explosion00");
+        for i in [1, 30, 60, 100] {
+            let path = dir.join(format!("explosion00-frame{i:03}.tga"));
+            let rgba = crate::io::tga::load_rgba(&path).expect("load fixture frame");
+            let gray =
+                crate::pipeline::run::rgba_to_gray_f32(&crate::io::tga::premultiply_alpha(&rgba));
+            for (name, p) in [
+                ("pipeline", FarnebackParams::pipeline_tuned()),
+                ("box", box_params()),
+            ] {
+                assert_matches_reference(&gray, &p, &format!("{name} frame {i}"));
+            }
+        }
     }
 
     #[test]
@@ -462,9 +635,10 @@ mod tests {
         // so peak scratch stays inside the budget.
         assert_eq!(concurrent_frames(128 * 128), SAMPLE_FRAMES);
         assert_eq!(concurrent_frames(512 * 512), SAMPLE_FRAMES);
-        assert_eq!(concurrent_frames(1024 * 1024), SAMPLE_FRAMES);
-        // 2048²: 134 MB per frame, so two fit the 256 MB budget.
-        assert_eq!(concurrent_frames(2048 * 2048), 2);
+        // 1024²: 36 MiB per frame, so seven fit the 256 MiB budget.
+        assert_eq!(concurrent_frames(1024 * 1024), 7);
+        // 2048²: 144 MiB per frame, so only one fits.
+        assert_eq!(concurrent_frames(2048 * 2048), 1);
         // 4096²: one frame already exceeds the budget — floor at serial.
         assert_eq!(concurrent_frames(4096 * 4096), 1);
         assert_eq!(concurrent_frames(0), SAMPLE_FRAMES);

@@ -1,13 +1,16 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use motionframe_engine::flow::FlowEngine;
 use motionframe_engine::io::metadata::{self, AtlasMetadata};
 use motionframe_engine::io::sequence;
 use motionframe_engine::io::tga::{load_rgba, save_tga};
 use motionframe_engine::io::{slice_atlas, InMemoryFrames};
 use motionframe_engine::pipeline::run::{self, EncodeResult};
 use motionframe_engine::pipeline::{ImageRgba8, Progress};
+use rayon::prelude::*;
 
-use crate::cli::config::ProgressMode;
+use crate::cli::config::{FlowEngineArg, ProgressMode};
 use crate::cli::job::{ConvertJob, SourceKind};
 use crate::cli::CliError;
 
@@ -25,8 +28,20 @@ pub fn run_convert(mut job: ConvertJob) -> Result<(), CliError> {
     let source = InMemoryFrames::new(frames)
         .map_err(|e| CliError::Pipeline(format!("frame source: {e}")))?;
     let progress_fn = |_p: Progress| {};
-    let cancel_fn = || false;
-    let result: EncodeResult = run::run_pipeline(&source, &job.options, &progress_fn, &cancel_fn)?;
+    let result: EncodeResult = pollster::block_on(async {
+        let engine = match job.flow_engine {
+            FlowEngineArg::Auto => FlowEngine::detect().await,
+            FlowEngineArg::Cpu => FlowEngine::Cpu,
+        };
+        run::run_pipeline(
+            &source,
+            &job.options,
+            &engine,
+            &progress_fn,
+            &Arc::default(),
+        )
+        .await
+    })?;
 
     write_outputs(&job.output, &result)?;
     emit_progress(job.progress, "done");
@@ -58,10 +73,15 @@ fn load_frames(job: &ConvertJob) -> Result<(Vec<ImageRgba8>, u32), CliError> {
                     dir.display()
                 )));
             }
-            let mut frames = Vec::with_capacity(files.len());
-            for file in &files {
-                frames.push(load_rgba(file)?);
-            }
+            // Decoded in parallel. Collecting every result before the `?`
+            // reports the first failing frame by index, not whichever thread
+            // failed first.
+            let frames = files
+                .par_iter()
+                .map(|file| load_rgba(file))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
             let count = u32::try_from(frames.len())
                 .map_err(|_| CliError::Argument("input sequence has too many frames".into()))?;
             Ok((frames, count))

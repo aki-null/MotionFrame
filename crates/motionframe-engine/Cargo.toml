@@ -12,20 +12,29 @@ name = "motionframe_engine"
 path = "src/lib.rs"
 
 [features]
-default = ["preview"]
+default = ["preview", "gpu"]
 preview = ["dep:wgpu", "dep:bytemuck", "dep:egui", "dep:egui-wgpu"]
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 
 [dependencies]
 image       = { version = "=0.25.10", default-features = false, features = ["tga", "png"] }
 serde       = { version = "=1.0.228", features = ["derive"] }
-serde_json  = "=1.0.149"
+serde_json  = "=1.0.157"
 wide        = "=1.4.0"
 thiserror   = "=2.0.18"
 rayon       = "=1.12.0"
+log         = "=0.4.29"
 wgpu        = { version = "=29.0.3", optional = true }
 bytemuck    = { version = "=1.25.0", features = ["derive"], optional = true }
 egui        = { version = "=0.34.2", optional = true }
 egui-wgpu   = { version = "=0.34.2", optional = true }
+
+# GPU flow in the browser asks WebGPU directly whether its adapter is the
+# fallback one, which wgpu does not expose.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys               = { version = "=0.3.98", optional = true }
+wasm-bindgen         = { version = "=0.2.121", optional = true }
+wasm-bindgen-futures = { version = "=0.4.71", optional = true }
 
 [lints]
 workspace = true
@@ -33,8 +42,18 @@ workspace = true
 [dev-dependencies]
 criterion    = "=0.8.2"
 flate2       = "=1.1.9"
-naga         = "=29.0.3"
+naga         = { version = "=29.0.3", features = ["wgsl-in"] }
+pollster     = "=0.4.0"
+env_logger   = "=0.11.10"
 
 [[bench]]
 name = "farneback"
 harness = false
+
+[[example]]
+name = "device_loss"
+required-features = ["gpu"]
+
+[[example]]
+name = "flow_bench"
+required-features = ["gpu"]

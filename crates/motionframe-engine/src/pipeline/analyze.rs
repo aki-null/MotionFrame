@@ -1,9 +1,15 @@
 //! Pipeline analysis: Lagrangian particle accumulator, flow normalization,
 //! L∞ clip, and sliding-overlap batch planning.
 
+use crate::flow::engine::{FlowEngine, Phase};
 use crate::flow::farneback::farneback;
+use crate::fma::mul_add;
 use crate::pipeline::{Flow, GenerateOptions, ImageF32, MotionVectorEncoding};
 use rayon::prelude::*;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Poll, Waker};
 
 /// Plan of which frames feed which Farneback batch.
 ///
@@ -11,9 +17,8 @@ use rayon::prelude::*;
 /// consecutive batches share their boundary frame so motion accumulation
 /// is continuous across the full sequence.
 ///
-/// Caller drives the work via `process_batch_slice` +
-/// `build_tail_flow_from_plan`, which lets progress + cooperative yields
-/// land between chunks instead of hiding inside one giant `par_iter`.
+/// [`compute_flows`] turns a plan into one flow per batch plus the tail.
+#[derive(Clone)]
 pub struct BatchPlan {
     /// Index lists for the main (full-length) batches.
     pub batches: Vec<Vec<usize>>,
@@ -63,19 +68,9 @@ pub fn plan_batches(frames_len: usize, opts: &GenerateOptions) -> BatchPlan {
     }
 }
 
-/// Run a slice of batches in parallel and return their flows.
-///
-/// Caller chooses the slice size: pass all batches for maximum rayon
-/// parallelism, or smaller chunks to yield between Farneback calls.
-pub fn process_batch_slice(
-    batches: &[Vec<usize>],
-    frames: &[ImageF32],
-    opts: &GenerateOptions,
-) -> Vec<Flow> {
-    process_batch_slice_with_progress(batches, frames, opts, &|| true, &|| {})
-}
-
 /// Run a slice of batches in parallel and call `batch_done` after each flow.
+/// Once `should_continue` reports false, each batch stops before its next
+/// Farneback run and yields no flow.
 ///
 /// Used by the pipeline to publish low-overhead, throttled progress during the
 /// long Farneback stage without splitting Rayon work into many smaller jobs.
@@ -89,11 +84,8 @@ pub fn process_batch_slice_with_progress(
     batches
         .par_iter()
         .map(|batch_indices| {
-            if !should_continue() {
-                return None;
-            }
             let batch_refs: Vec<&ImageF32> = batch_indices.iter().map(|&i| &frames[i]).collect();
-            let mut flow = accumulate_displacement(&batch_refs, opts);
+            let mut flow = accumulate_displacement(&batch_refs, opts, should_continue)?;
             normalize_flow(&mut flow);
             batch_done();
             Some(flow)
@@ -104,56 +96,429 @@ pub fn process_batch_slice_with_progress(
         .collect()
 }
 
+/// Compute one flow per main batch of `plan`, then the tail flow, on `engine`.
+///
+/// Returns `None` once `cancel` is set. `progress` receives the stage's
+/// completed fraction, increasing and below 1, at most about 64 times per pass
+/// over the batches. Polled from outside the rayon pool, the CPU pass runs as
+/// a pool job that never blocks the polling thread, and every report comes
+/// from that thread. Polled from a pool thread, the pass runs inline.
+///
+/// A GPU engine that cannot run these frames, or hits a device error, falls
+/// back to the CPU for the whole stage, logging why: at info level for frames
+/// it does not support, at warn on a device error.
+// allow(future_not_send): GPU handles are `!Send` on wasm; one thread drives this.
+#[allow(clippy::future_not_send)]
+pub async fn compute_flows(
+    engine: &FlowEngine,
+    plan: &BatchPlan,
+    frames: Arc<[ImageF32]>,
+    opts: &GenerateOptions,
+    cancel: &Arc<AtomicBool>,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Option<Vec<Flow>> {
+    compute_flows_traced(engine, plan, frames, opts, cancel, progress, &mut |_| {}).await
+}
+
+/// [`compute_flows`] that also reports each host-side [`Phase`] transition of
+/// the GPU driver to `trace`. The CPU engine reports nothing.
+#[cfg_attr(
+    not(feature = "gpu"),
+    allow(
+        clippy::unused_async,
+        unused_variables,
+        clippy::needless_pass_by_ref_mut
+    )
+)]
+#[allow(clippy::future_not_send)]
+pub async fn compute_flows_traced(
+    engine: &FlowEngine,
+    plan: &BatchPlan,
+    frames: Arc<[ImageF32]>,
+    opts: &GenerateOptions,
+    cancel: &Arc<AtomicBool>,
+    progress: &(dyn Fn(f32) + Sync),
+    trace: &mut dyn FnMut(Phase),
+) -> Option<Vec<Flow>> {
+    let stage = StageProgress::new(plan.batches.len(), progress);
+    let batch_done = || stage.batch_done();
+    match engine {
+        FlowEngine::Cpu => {}
+        #[cfg(feature = "gpu")]
+        FlowEngine::Gpu(gpu) => {
+            let should_continue = || !cancel.load(Ordering::Relaxed);
+            match gpu_flows(
+                gpu,
+                plan,
+                &frames,
+                opts,
+                &should_continue,
+                &batch_done,
+                trace,
+            )
+            .await
+            {
+                Ok(flows) => return Some(flows),
+                Err(crate::flow::gpu::GpuFlowError::Cancelled) => return None,
+                // A run that failed after a cancel ends cancelled.
+                Err(_) if !should_continue() => return None,
+                Err(e) => log::log!(e.log_level(), "GPU flow failed, computing on the CPU: {e}"),
+            }
+            stage.restart();
+        }
+    }
+    cpu_flows(plan, frames, opts, cancel, &batch_done).await
+}
+
+/// CPU arm of [`compute_flows`]: the main batches, then the tail, computed on
+/// the rayon pool while the calling task awaits them instead of blocking. On
+/// the web the calling thread runs the worker's event loop: left free, it
+/// takes Cancel messages mid-pass, and it reports progress, since only its
+/// messages reach the page.
+async fn cpu_flows(
+    plan: &BatchPlan,
+    frames: Arc<[ImageF32]>,
+    opts: &GenerateOptions,
+    cancel: &Arc<AtomicBool>,
+    batch_done: &(dyn Fn() + Sync),
+) -> Option<Vec<Flow>> {
+    // A pool thread parked on the job could leave it no thread to run on.
+    if rayon::current_thread_index().is_some() {
+        return cpu_pass(
+            plan,
+            &frames,
+            opts,
+            &|| !cancel.load(Ordering::Relaxed),
+            batch_done,
+        );
+    }
+    let pass = Arc::new(CpuPass::default());
+    // Stops the job if this future is dropped before it finishes.
+    let _abandon = Abandon(Arc::clone(&pass));
+    let job = Arc::clone(&pass);
+    let cancel = Arc::clone(cancel);
+    let (plan, opts) = (plan.clone(), opts.clone());
+    rayon::spawn(move || {
+        // Caught to resume on the awaiting task, as the panic of a blocking
+        // `par_iter` would; a panic in a spawned job aborts the process.
+        let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            cpu_pass(
+                &plan,
+                &frames,
+                &opts,
+                &|| !cancel.load(Ordering::Relaxed) && !job.abandoned.load(Ordering::SeqCst),
+                &|| {
+                    job.done.fetch_add(1, Ordering::SeqCst);
+                    job.wake();
+                },
+            )
+        }));
+        *job.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
+        job.wake();
+    });
+
+    let mut reported = 0;
+    let run = std::future::poll_fn(|cx| {
+        *pass.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+        // Taken before reading `done`: once the result is in, `done` is final.
+        let result = pass
+            .result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let done = pass.done.load(Ordering::SeqCst);
+        for _ in reported..done {
+            batch_done();
+        }
+        reported = done;
+        result.map_or(Poll::Pending, Poll::Ready)
+    })
+    .await;
+    run.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// The main batches, then the tail. `None` once `should_continue` reports
+/// false.
+fn cpu_pass(
+    plan: &BatchPlan,
+    frames: &[ImageF32],
+    opts: &GenerateOptions,
+    should_continue: &(dyn Fn() -> bool + Sync),
+    batch_done: &(dyn Fn() + Sync),
+) -> Option<Vec<Flow>> {
+    let mut flows =
+        process_batch_slice_with_progress(&plan.batches, frames, opts, should_continue, batch_done);
+    if !should_continue() {
+        return None;
+    }
+    flows.push(build_tail_flow_from_plan(
+        plan,
+        frames,
+        opts,
+        should_continue,
+    )?);
+    Some(flows)
+}
+
+/// What the CPU pass's job shares with the task awaiting it.
+#[derive(Default)]
+struct CpuPass {
+    /// Main batches completed.
+    done: AtomicUsize,
+    /// Set once the awaiting task is dropped: the job stops at its next
+    /// Farneback run.
+    abandoned: AtomicBool,
+    /// The job's flows, `None` when cancelled, or its panic.
+    result: Mutex<Option<std::thread::Result<Option<Vec<Flow>>>>>,
+    /// The awaiting task, woken after each batch and when the job ends.
+    waker: Mutex<Option<Waker>>,
+}
+
+/// Marks its pass abandoned when dropped.
+struct Abandon(Arc<CpuPass>);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        self.0.abandoned.store(true, Ordering::SeqCst);
+    }
+}
+
+impl CpuPass {
+    fn wake(&self) {
+        if let Some(waker) = &*self.waker.lock().unwrap_or_else(PoisonError::into_inner) {
+            waker.wake_by_ref();
+        }
+    }
+}
+
+/// Flow-stage progress as the stage's completed fraction.
+///
+/// A pass over the main batches spreads its completions over the fraction
+/// left when it starts. The CPU pass that replaces a failed GPU pass starts
+/// where the GPU's reports stopped, so progress keeps moving through the
+/// fallback and never moves backward. The tail counts as one more batch, so
+/// no report reaches 1: the caller marks the stage done.
+struct StageProgress<'a> {
+    report: &'a (dyn Fn(f32) + Sync),
+    batches: usize,
+    /// Completions per report, capping a pass at about 64 reports.
+    stride: usize,
+    /// Held while reporting, so reports leave in increasing order.
+    pass: Mutex<Pass>,
+}
+
+#[derive(Default)]
+struct Pass {
+    /// Stage fraction where this pass starts.
+    start: f32,
+    /// Main batches this pass completed.
+    done: usize,
+    /// Last fraction reported by any pass.
+    last: f32,
+}
+
+impl<'a> StageProgress<'a> {
+    fn new(batches: usize, report: &'a (dyn Fn(f32) + Sync)) -> Self {
+        Self {
+            report,
+            batches,
+            stride: batches.div_ceil(64).max(1),
+            pass: Mutex::default(),
+        }
+    }
+
+    fn batch_done(&self) {
+        let mut pass = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
+        pass.done += 1;
+        if pass.done.is_multiple_of(self.stride) || pass.done == self.batches {
+            let share = pass.done as f32 / (self.batches + 1) as f32;
+            pass.last = (1.0 - pass.start).mul_add(share, pass.start);
+            (self.report)(pass.last);
+        }
+    }
+
+    /// Begin a pass that redoes every batch, from the last reported fraction.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    fn restart(&self) {
+        let mut pass = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
+        pass.start = pass.last;
+        pass.done = 0;
+    }
+}
+
+/// GPU arm of [`compute_flows`]: the GPU computes every pair's forward and
+/// backward flow; the CPU integrates them per batch exactly as
+/// `accumulate_displacement` does.
+#[cfg(feature = "gpu")]
+#[allow(clippy::future_not_send)]
+async fn gpu_flows(
+    gpu: &crate::flow::gpu::GpuFlow,
+    plan: &BatchPlan,
+    frames: &[ImageF32],
+    opts: &GenerateOptions,
+    should_continue: &(dyn Fn() -> bool + Sync),
+    batch_done: &(dyn Fn() + Sync),
+    trace: &mut dyn FnMut(Phase),
+) -> Result<Vec<Flow>, crate::flow::gpu::GpuFlowError> {
+    // Units in output order: each main batch, then the tail (no pairs when
+    // the sequence does not loop, which yields the zero flow).
+    let tail = wrap_indices(plan, opts).unwrap_or_default();
+    let units: Vec<Vec<(usize, usize)>> = plan
+        .batches
+        .iter()
+        .chain(std::iter::once(&tail))
+        .map(|indices| {
+            if indices.len() < 2 {
+                return Vec::new();
+            }
+            effective_frames(indices, opts)
+                .windows(2)
+                .map(|w| (w[0], w[1]))
+                .collect()
+        })
+        .collect();
+    let pairs: Vec<(usize, usize)> = units.iter().flatten().copied().collect();
+
+    let mut integrator = Integrator::new(
+        units.iter().map(Vec::len).collect(),
+        plan.batches.len(),
+        frames[0].width,
+        frames[0].height,
+        batch_done,
+    );
+    gpu.run(
+        frames,
+        &pairs,
+        &opts.farneback,
+        should_continue,
+        &mut |fwd, bwd| integrator.push(&fwd, &bwd),
+        trace,
+    )
+    .await?;
+    Ok(integrator.finish())
+}
+
+/// Integrates per-pair flows into per-unit flows as they stream in, in order.
+#[cfg(feature = "gpu")]
+struct Integrator<'a> {
+    pairs_per_unit: Vec<usize>,
+    main_units: usize,
+    width: u32,
+    height: u32,
+    unit: usize,
+    pairs_left: usize,
+    acc: Flow,
+    out: Vec<Flow>,
+    batch_done: &'a (dyn Fn() + Sync),
+}
+
+#[cfg(feature = "gpu")]
+impl<'a> Integrator<'a> {
+    fn new(
+        pairs_per_unit: Vec<usize>,
+        main_units: usize,
+        width: u32,
+        height: u32,
+        batch_done: &'a (dyn Fn() + Sync),
+    ) -> Self {
+        let mut integrator = Self {
+            out: Vec::with_capacity(pairs_per_unit.len()),
+            pairs_per_unit,
+            main_units,
+            width,
+            height,
+            unit: 0,
+            pairs_left: 0,
+            acc: Flow::zeros(width, height),
+            batch_done,
+        };
+        integrator.advance();
+        integrator
+    }
+
+    fn push(&mut self, fwd: &Flow, bwd: &Flow) {
+        integrate_pair(&mut self.acc, fwd, bwd);
+        self.pairs_left -= 1;
+        if self.pairs_left == 0 {
+            let mut flow = std::mem::replace(&mut self.acc, Flow::zeros(self.width, self.height));
+            normalize_flow(&mut flow);
+            self.emit(flow);
+            self.advance();
+        }
+    }
+
+    fn emit(&mut self, flow: Flow) {
+        self.out.push(flow);
+        if self.unit < self.main_units {
+            (self.batch_done)();
+        }
+        self.unit += 1;
+    }
+
+    /// Emit zero flows for units without pairs, then arm the next unit.
+    fn advance(&mut self) {
+        while let Some(&n) = self.pairs_per_unit.get(self.unit) {
+            if n > 0 {
+                self.pairs_left = n;
+                return;
+            }
+            self.emit(Flow::zeros(self.width, self.height));
+        }
+    }
+
+    fn finish(self) -> Vec<Flow> {
+        debug_assert_eq!(self.unit, self.pairs_per_unit.len());
+        self.out
+    }
+}
+
+/// Frame indices the loop-mode wrap integrates over: the trailing partial
+/// batch (or the last full batch's final frame) followed by frame 0. `None`
+/// when the sequence does not loop.
+fn wrap_indices(plan: &BatchPlan, opts: &GenerateOptions) -> Option<Vec<usize>> {
+    if !opts.is_loop {
+        return None;
+    }
+    let mut indices = match &plan.tail_batch {
+        Some(tail) if !tail.is_empty() => tail.clone(),
+        _ => plan
+            .last_valid_batch
+            .as_ref()
+            .map_or_else(|| vec![0], |lvb| vec![lvb[lvb.len() - 1]]),
+    };
+    indices.push(0);
+    Some(indices)
+}
+
 /// Build the final motion vector frame using indices from `plan`.
 ///
 /// Loop mode: wrap from the tail (or last-valid-batch seed) into `frames[0]`.
 /// Non-loop mode: emit zero MV (hard cut on shader wrap — correct for
-/// one-shot effects that come to rest).
+/// one-shot effects that come to rest). `None` once `should_continue` reports
+/// false.
 pub fn build_tail_flow_from_plan(
     plan: &BatchPlan,
     frames: &[ImageF32],
     opts: &GenerateOptions,
-) -> Flow {
-    let tail_refs: Option<Vec<&ImageF32>> = plan
-        .tail_batch
-        .as_ref()
-        .map(|indices| indices.iter().map(|&i| &frames[i]).collect());
-    let last_valid_refs: Option<Vec<&ImageF32>> = plan
-        .last_valid_batch
-        .as_ref()
-        .map(|indices| indices.iter().map(|&i| &frames[i]).collect());
-    build_tail_flow(
-        opts.is_loop,
-        tail_refs.as_deref().unwrap_or(&[]),
-        last_valid_refs.as_deref(),
-        &frames[0],
-        opts,
-    )
+    should_continue: &(dyn Fn() -> bool + Sync),
+) -> Option<Flow> {
+    let Some(indices) = wrap_indices(plan, opts) else {
+        return Some(Flow::zeros(frames[0].width, frames[0].height));
+    };
+    let wrap_refs: Vec<&ImageF32> = indices.iter().map(|&i| &frames[i]).collect();
+    let mut flow = accumulate_displacement(&wrap_refs, opts, should_continue)?;
+    normalize_flow(&mut flow);
+    Some(flow)
 }
 
-/// Build the final motion vector frame for the tail.
-///
-/// Loop mode: wrap from the tail (or last-valid-batch seed) into `frames[0]`.
-/// Non-loop mode: zero MV (hard cut on shader wrap).
-fn build_tail_flow(
-    is_loop: bool,
-    tail_batch: &[&ImageF32],
-    last_valid_batch: Option<&[&ImageF32]>,
-    first_frame: &ImageF32,
-    opts: &GenerateOptions,
-) -> Flow {
-    if !is_loop {
-        return Flow::zeros(first_frame.width, first_frame.height);
-    }
-    let mut wrap_refs: Vec<&ImageF32> = if tail_batch.is_empty() {
-        last_valid_batch.map_or_else(|| vec![first_frame], |lvb| vec![lvb[lvb.len() - 1]])
+/// The frames a batch integrates over: all of them, or only the first and last
+/// when skipped frames are not analyzed. `frames` must hold at least two.
+fn effective_frames<T: Copy>(frames: &[T], opts: &GenerateOptions) -> Vec<T> {
+    if opts.analyze_skipped_frames {
+        frames.to_vec()
     } else {
-        tail_batch.to_vec()
-    };
-    wrap_refs.push(first_frame);
-    let mut flow = accumulate_displacement(&wrap_refs, opts);
-    normalize_flow(&mut flow);
-    flow
+        vec![frames[0], frames[frames.len() - 1]]
+    }
 }
 
 /// Accumulate displacement using Lagrangian particle integration (Heun's method).
@@ -161,26 +526,27 @@ fn build_tail_flow(
 /// Per-pair Farneback flow is sampled at the *current particle position*
 /// (not the static origin), so total displacement tracks correctly when
 /// sub-frame motion is non-trivial.
-fn accumulate_displacement(frames: &[&ImageF32], opts: &GenerateOptions) -> Flow {
+/// `None` once `should_continue` reports false, checked before each Farneback
+/// run.
+fn accumulate_displacement(
+    frames: &[&ImageF32],
+    opts: &GenerateOptions,
+    should_continue: &(dyn Fn() -> bool + Sync),
+) -> Option<Flow> {
     if frames.len() < 2 {
         if let Some(f) = frames.first() {
-            return Flow::zeros(f.width, f.height);
+            return Some(Flow::zeros(f.width, f.height));
         }
-        return Flow::zeros(1, 1);
+        return Some(Flow::zeros(1, 1));
     }
 
-    // If not analyzing skipped frames, collapse to [first, last]
-    let effective_frames: Vec<&ImageF32> = if opts.analyze_skipped_frames {
-        frames.to_vec()
-    } else {
-        vec![frames[0], frames[frames.len() - 1]]
-    };
+    let effective = effective_frames(frames, opts);
+    let mut acc = Flow::zeros(effective[0].width, effective[0].height);
 
-    let w = effective_frames[0].width;
-    let h = effective_frames[0].height;
-    let mut acc = Flow::zeros(w, h);
-
-    for pair in effective_frames.windows(2) {
+    for pair in effective.windows(2) {
+        if !should_continue() {
+            return None;
+        }
         // Per-step bidirectional combine: run forward and backward
         // Farneback on the pair and average the two displacement
         // fields before integrating. Doing this per-pair means
@@ -189,12 +555,20 @@ fn accumulate_displacement(frames: &[&ImageF32], opts: &GenerateOptions) -> Flow
         // way it does when forward and backward are accumulated
         // separately and combined only at the output.
         let f = farneback(pair[0], pair[1], &opts.farneback);
+        if !should_continue() {
+            return None;
+        }
         let b = farneback(pair[1], pair[0], &opts.farneback);
-        let flow = crate::pipeline::bidirectional::combine_bidirectional(&f, &b);
-        apply_step(&mut acc, &flow);
+        integrate_pair(&mut acc, &f, &b);
     }
 
-    acc
+    Some(acc)
+}
+
+/// Fold one pair's forward and backward flow into the batch accumulator.
+fn integrate_pair(acc: &mut Flow, forward: &Flow, backward: &Flow) {
+    let flow = crate::pipeline::bidirectional::combine_bidirectional(forward, backward);
+    apply_step(acc, &flow);
 }
 
 /// Heun's method (improved Euler) integration step.
@@ -203,20 +577,19 @@ fn accumulate_displacement(frames: &[&ImageF32], opts: &GenerateOptions) -> Flow
 /// from O(dt) to O(dt²). Visible improvement on divergent/convergent motion
 /// (explosions, implosions).
 fn apply_step(acc: &mut Flow, flow: &Flow) {
-    let w = acc.width;
-    let h = acc.height;
-    for y in 0..h {
-        for x in 0..w {
-            let [adx, ady] = *acc.at(x, y);
+    // Rows are independent: each pixel reads only its own accumulator entry.
+    let w = acc.width as usize;
+    acc.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let [adx, ady] = *pixel;
             let sx = x as f32 + adx;
             let sy = y as f32 + ady;
             let [k1x, k1y] = sample_remap(flow, sx, sy);
             let [k2x, k2y] = sample_remap(flow, sx + k1x, sy + k1y);
-            let pixel = acc.at_mut(x, y);
             pixel[0] += 0.5 * (k1x + k2x);
             pixel[1] += 0.5 * (k1y + k2y);
         }
-    }
+    });
 }
 
 /// Bicubic (Catmull-Rom) sampling of a flow field with zero-fill border.
@@ -247,10 +620,10 @@ fn sample_remap(flow: &Flow, x: f32, y: f32) -> [f32; 2] {
         let t2 = t * t;
         let t3 = t2 * t;
         [
-            (-0.5f32).mul_add(t3, 0.5f32.mul_add(-t, t2)),
-            1.5f32.mul_add(t3, (-2.5f32).mul_add(t2, 1.0)),
-            (-1.5f32).mul_add(t3, 2.0f32.mul_add(t2, 0.5 * t)),
-            0.5f32.mul_add(t3, -0.5 * t2),
+            mul_add(-0.5, t3, mul_add(0.5, -t, t2)),
+            mul_add(1.5, t3, mul_add(-2.5, t2, 1.0)),
+            mul_add(-1.5, t3, mul_add(2.0, t2, 0.5 * t)),
+            mul_add(0.5, t3, -0.5 * t2),
         ]
     };
 
@@ -264,8 +637,8 @@ fn sample_remap(flow: &Flow, x: f32, y: f32) -> [f32; 2] {
             let ix = x0 - 1 + ii;
             let val = fetch(ix, iy);
             let weight = wx[ii as usize] * wy[jj as usize];
-            result[0] = val[0].mul_add(weight, result[0]);
-            result[1] = val[1].mul_add(weight, result[1]);
+            result[0] = mul_add(val[0], weight, result[0]);
+            result[1] = mul_add(val[1], weight, result[1]);
         }
     }
 
@@ -330,7 +703,6 @@ pub fn update_max_strength(max_strength: &mut f32, flow: &Flow, encoding: Motion
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn clip_flow_linf_preserves_direction() {
@@ -367,6 +739,62 @@ mod tests {
         assert!((dy - 0.5).abs() < 1e-6);
     }
 
+    /// Fractions each pass reports, pass `i` completing `completions[i]` of
+    /// `batches` batches before the next restarts.
+    fn stage_reports(batches: usize, completions: &[usize]) -> Vec<Vec<f32>> {
+        let reports = Mutex::new(Vec::new());
+        let report = |f: f32| reports.lock().unwrap().push(f);
+        let stage = StageProgress::new(batches, &report);
+        let mut passes = Vec::new();
+        for (i, &n) in completions.iter().enumerate() {
+            if i > 0 {
+                stage.restart();
+            }
+            for _ in 0..n {
+                stage.batch_done();
+            }
+            passes.push(std::mem::take(&mut *reports.lock().unwrap()));
+        }
+        passes
+    }
+
+    fn increasing_below_one(passes: &[Vec<f32>]) -> bool {
+        let all: Vec<f32> = passes.concat();
+        all.iter().all(|f| (0.0..1.0).contains(f)) && all.windows(2).all(|w| w[0] < w[1])
+    }
+
+    #[test]
+    fn stage_progress_reports_each_batch_of_small_stages() {
+        for batches in [1, 2, 64] {
+            let passes = stage_reports(batches, &[batches]);
+            assert_eq!(passes[0].len(), batches);
+            assert!(increasing_below_one(&passes));
+        }
+    }
+
+    #[test]
+    fn stage_progress_caps_reports_of_large_stages() {
+        for batches in [65, 129, 10_000] {
+            let passes = stage_reports(batches, &[batches]);
+            assert!(passes[0].len() <= 64, "{batches}: {}", passes[0].len());
+            assert!(passes[0].len() >= 32, "{batches}: {}", passes[0].len());
+        }
+    }
+
+    #[test]
+    fn stage_progress_keeps_advancing_through_a_fallback() {
+        // GPU failing after 3 of 10 batches, after all 10, and at the start.
+        for gpu_done in [3, 10, 0] {
+            let passes = stage_reports(10, &[gpu_done, 10]);
+            assert!(increasing_below_one(&passes), "{gpu_done}: {passes:?}");
+            assert_eq!(passes[1].len(), 10, "{gpu_done}: {passes:?}");
+        }
+        // A large stage's late fallback still reports its full pass.
+        let passes = stage_reports(1000, &[1000, 1000]);
+        assert!(increasing_below_one(&passes));
+        assert_eq!(passes[1].len(), passes[0].len());
+    }
+
     #[test]
     fn process_batch_slice_with_progress_stops_dispatch_after_cancel() {
         let frames = vec![
@@ -392,7 +820,8 @@ mod tests {
         let started = AtomicUsize::new(0);
         let should_continue = || {
             let count = started.fetch_add(1, Ordering::Relaxed);
-            if count == 0 {
+            // The second check is the first batch's backward run.
+            if count == 1 {
                 cancelled.store(true, Ordering::Relaxed);
                 true
             } else {
@@ -409,6 +838,168 @@ mod tests {
         });
 
         assert_eq!(flows.len(), 1);
+    }
+
+    /// A batch in flight when the stage is cancelled skips its remaining
+    /// Farneback runs: a cancel waits for one run, not one pair or batch.
+    #[test]
+    fn cancelled_batch_skips_its_remaining_farneback_runs() {
+        let frames: Vec<ImageF32> = (0..4)
+            .map(|i| ImageF32 {
+                width: 16,
+                height: 16,
+                data: vec![i as f32; 16 * 16],
+            })
+            .collect();
+        let checks = AtomicUsize::new(0);
+        // Cancelled during the second pair's forward run.
+        let should_continue = || checks.fetch_add(1, Ordering::SeqCst) < 3;
+
+        let flows = process_batch_slice_with_progress(
+            &[vec![0, 1, 2, 3]],
+            &frames,
+            &GenerateOptions::default(),
+            &should_continue,
+            &|| {},
+        );
+
+        assert!(flows.is_empty());
+        assert_eq!(checks.load(Ordering::SeqCst), 4);
+    }
+
+    /// On the web the calling thread runs the worker's event loop, which posts
+    /// progress to the page and takes Cancel messages. The CPU pass must leave
+    /// it free: progress arrives on it, and a cancel it takes mid-pass stops
+    /// the pass.
+    #[test]
+    fn cpu_flows_leave_the_calling_thread_free() {
+        use std::future::Future as _;
+        let frames = textured_frames(129, 96);
+        let opts = GenerateOptions {
+            frame_skip: 0,
+            ..GenerateOptions::default()
+        };
+        let plan = plan_batches(frames.len(), &opts);
+        assert!(plan.batches.len() >= 64);
+        let caller = std::thread::current().id();
+        let report_threads = Mutex::new(Vec::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = |_| {
+            report_threads
+                .lock()
+                .unwrap()
+                .push(std::thread::current().id());
+        };
+        let flows = {
+            let mut pass = std::pin::pin!(compute_flows(
+                &FlowEngine::Cpu,
+                &plan,
+                frames,
+                &opts,
+                &cancel,
+                &progress,
+            ));
+            // The event loop: between polls of the pass, it takes a Cancel
+            // once progress has reached it.
+            pollster::block_on(std::future::poll_fn(|cx| {
+                let poll = pass.as_mut().poll(cx);
+                if poll.is_pending() && !report_threads.lock().unwrap().is_empty() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                poll
+            }))
+        };
+
+        let threads = report_threads.into_inner().unwrap();
+        assert!(flows.is_none(), "the cancel did not stop the pass");
+        assert!(
+            !threads.is_empty() && threads.iter().all(|&t| t == caller),
+            "progress left the calling thread: {threads:?}"
+        );
+    }
+
+    /// Frames with texture for Farneback to track.
+    fn textured_frames(count: usize, side: u32) -> Arc<[ImageF32]> {
+        (0..count)
+            .map(|i| ImageF32 {
+                width: side,
+                height: side,
+                data: (0..(side * side) as usize)
+                    .map(|p| ((p * 7 + i * 3) % 251) as f32)
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// A batch job that runs a pipeline per sequence polls from a pool
+    /// thread. The CPU pass still completes there, even on a single thread.
+    #[test]
+    fn cpu_flows_complete_when_polled_from_the_pool() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let frames = textured_frames(9, 32);
+            let opts = GenerateOptions {
+                frame_skip: 0,
+                ..GenerateOptions::default()
+            };
+            let plan = plan_batches(frames.len(), &opts);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("test thread pool");
+            let flows = pool.install(|| {
+                pollster::block_on(compute_flows(
+                    &FlowEngine::Cpu,
+                    &plan,
+                    frames,
+                    &opts,
+                    &Arc::default(),
+                    &|_| {},
+                ))
+            });
+            let _ = send.send((flows.map(|f| f.len()), plan.batches.len()));
+        });
+
+        let (flows, batches) = receive
+            .recv_timeout(std::time::Duration::from_mins(1))
+            .expect("the pass hung");
+        assert_eq!(flows, Some(batches + 1));
+    }
+
+    /// Dropping the stage's future stops its CPU pass: the pass releases the
+    /// frames after the Farneback runs in flight, not after every batch.
+    #[test]
+    fn dropped_cpu_flows_stop_their_pass() {
+        use std::future::Future as _;
+        // 400 batches: seconds of work in an unoptimized build.
+        let frames = textured_frames(401, 64);
+        let frames_alive = Arc::downgrade(&frames);
+        let opts = GenerateOptions {
+            frame_skip: 0,
+            ..GenerateOptions::default()
+        };
+        let plan = plan_batches(frames.len(), &opts);
+        let cancel = Arc::default();
+        let mut pass = Box::pin(compute_flows(
+            &FlowEngine::Cpu,
+            &plan,
+            frames,
+            &opts,
+            &cancel,
+            &|_| {},
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pass.as_mut().poll(&mut cx).is_pending());
+        drop(pass);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while frames_alive.strong_count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pass kept running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

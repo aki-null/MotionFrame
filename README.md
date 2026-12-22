@@ -90,6 +90,20 @@ The CLI writes:
 - `<prefix>_motion_atlas.tga`
 - `<prefix>_meta.json`
 
+Optical flow runs on the GPU when one is available. GPU and CPU motion atlas
+bytes usually agree to ±1. They can differ by much more where the image does not
+determine the motion, such as along stripes or a straight edge. Pass
+`--flow-engine cpu` for output that is reproducible across machines with
+different GPUs.
+
+`--progress json` writes one JSON object per stderr line, errors included. These
+exceptions stay plain text:
+
+- invalid command-line arguments
+- an error loading the config file when only that file sets `json`
+- the warning about an invalid `RUST_LOG`
+- warnings that GPU drivers print themselves, which `--flow-engine cpu` avoids
+
 Use `motionframe convert --help` for all conversion options.
 
 ## Migration from Python MotionFrame

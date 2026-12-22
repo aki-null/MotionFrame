@@ -32,6 +32,17 @@ pub enum ResizeAlgorithmArg {
     Lanczos,
 }
 
+/// Where optical flow runs (`flow_engine` in the config file). `cpu` output is
+/// reproducible across machines with different GPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum FlowEngineArg {
+    /// The GPU when a hardware adapter is available, else the CPU.
+    Auto,
+    /// The CPU.
+    Cpu,
+}
+
 /// Progress output mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -81,6 +92,7 @@ pub struct CliConfig {
     pub input_atlas_cols: Option<u32>,
     pub input_atlas_rows: Option<u32>,
     pub trim_tail: Option<bool>,
+    pub flow_engine: Option<FlowEngineArg>,
     pub progress: Option<ProgressMode>,
 }
 
@@ -123,6 +135,7 @@ impl CliConfig {
         self.input_atlas_cols = args.input_atlas_cols.or(self.input_atlas_cols);
         self.input_atlas_rows = args.input_atlas_rows.or(self.input_atlas_rows);
         self.trim_tail = args.trim_tail().or(self.trim_tail);
+        self.flow_engine = args.flow_engine.or(self.flow_engine);
         self.progress = if args.quiet {
             Some(ProgressMode::None)
         } else {
