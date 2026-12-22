@@ -451,8 +451,8 @@ mod tests {
         let mut atlas = ImageRgba8::zeros(4, 4);
         let mut tile = ImageRgba8::zeros(2, 2);
         // Fill tile with known values
-        for i in 0..16 {
-            tile.data[i] = (i as u8) + 1;
+        for (i, v) in tile.data.iter_mut().enumerate() {
+            *v = (i as u8) + 1;
         }
         blit_extrude(&mut atlas, &tile, 1, 1, 0);
         // Check pixel at atlas (1,1) = tile (0,0) = [1,2,3,4]

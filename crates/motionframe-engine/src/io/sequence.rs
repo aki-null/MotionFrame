@@ -232,6 +232,6 @@ mod tests {
     #[test]
     fn collect_sequence_files_nonexistent_dir() {
         let result = collect_sequence_files(Path::new("/no/such/dir"), "a", 3, "png");
-        assert!(result.is_empty());
+        assert_eq!(result, Vec::<PathBuf>::new());
     }
 }

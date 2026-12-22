@@ -27,9 +27,9 @@ fi
 # pinned in crates/motionframe-web-worker/rust-toolchain.toml). The +atomics
 # target-feature alone does not currently auto-pass --shared-memory to wasm-ld
 # in this nightly, so we forward the linker args explicitly. wasm-bindgen's
-# threading post-processing requires the four __wasm_init_tls / __tls_*
-# symbols to be exported (verified by trial: dropping any of them fails at
-# `wasm-bindgen` step with "failed to find __tls_<name>").
+# threading post-processing requires __heap_base and the four __wasm_init_tls /
+# __tls_* symbols to be exported (verified by trial: dropping any of them fails
+# at `wasm-bindgen` step with "failed to find <name>").
 # `+atomics` is unstable in rustc, which emits a multi-line warning on every
 # compilation. The diagnostic isn't tied to a lint name so `#[allow(...)]`
 # can't suppress it. Filter the warning header, its `|` border line, the
@@ -39,6 +39,7 @@ RUSTFLAGS="-C target-feature=+simd128,+bulk-memory,+mutable-globals,+atomics \
   -C link-arg=--shared-memory \
   -C link-arg=--import-memory \
   -C link-arg=--max-memory=4294967296 \
+  -C link-arg=--export=__heap_base \
   -C link-arg=--export=__wasm_init_tls \
   -C link-arg=--export=__tls_size \
   -C link-arg=--export=__tls_align \

@@ -58,7 +58,9 @@ fn gray(frames: &[ImageRgba8]) -> Vec<ImageF32> {
             height: f.height,
             data: f
                 .data
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| f32::from(p[1]) * f32::from(p[3]) / 255.0)
                 .collect(),
         })

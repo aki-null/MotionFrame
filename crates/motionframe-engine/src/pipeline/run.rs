@@ -407,7 +407,7 @@ pub async fn run_pipeline(
 /// Base luma uses BT.601 fixed-point on the premultiplied RGB.
 pub(crate) fn rgba_to_gray_f32(img: &ImageRgba8) -> ImageF32 {
     let mut result = ImageF32::zeros(img.width, img.height);
-    for (i, chunk) in img.data.chunks_exact(4).enumerate() {
+    for (i, chunk) in img.data.as_chunks::<4>().0.iter().enumerate() {
         let r = u32::from(chunk[0]);
         let g = u32::from(chunk[1]);
         let b = u32::from(chunk[2]);

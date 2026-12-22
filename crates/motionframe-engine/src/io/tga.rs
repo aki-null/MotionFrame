@@ -58,7 +58,9 @@ pub fn encode_tga_bytes(image: &ImageRgba8) -> Result<Vec<u8>, PipelineError> {
 /// whereas truncation would lose it (`255 * 0.999 → 254`).
 pub fn premultiply_alpha(rgba: &ImageRgba8) -> ImageRgba8 {
     let mut out = ImageRgba8::zeros(rgba.width, rgba.height);
-    for (chunk_in, chunk_out) in rgba.data.chunks_exact(4).zip(out.data.chunks_exact_mut(4)) {
+    let pixels_in = rgba.data.as_chunks::<4>().0;
+    let pixels_out = out.data.as_chunks_mut::<4>().0;
+    for (chunk_in, chunk_out) in pixels_in.iter().zip(pixels_out) {
         let a = f32::from(chunk_in[3]) / 255.0;
         chunk_out[0] = f32::from(chunk_in[0]).mul_add(a, 0.5).min(255.0) as u8;
         chunk_out[1] = f32::from(chunk_in[1]).mul_add(a, 0.5).min(255.0) as u8;

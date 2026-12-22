@@ -412,7 +412,7 @@ mod tests {
     fn detect_tile_count_smooth_image_returns_none() {
         // Pure 64×64 mid-grey: no structure at all.
         let mut data = vec![128u8; 64 * 64 * 4];
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let src = ImageRgba8 {
