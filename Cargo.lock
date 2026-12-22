@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "motionframe-desktop"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clap",
  "eframe",
@@ -1719,7 +1719,7 @@ dependencies = [
 
 [[package]]
 name = "motionframe-engine"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -1744,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "motionframe-ui"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "motionframe-web"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "console_error_panic_hook",
  "console_log",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "motionframe-web-worker"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "console_error_panic_hook",
  "console_log",
