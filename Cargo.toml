@@ -40,7 +40,8 @@ similar_names = "allow"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Keep the default `panic = "unwind"`: the GPU flow poller catches the panic
+# wgpu raises when polling a lost Vulkan device, then falls back to the CPU.
 strip = "symbols"
 
 [profile.release.package."motionframe-engine"]

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::cli::config::{LayoutMode, MotionVectorEncodingArg, ResizeAlgorithmArg};
+use crate::cli::config::{FlowEngineArg, LayoutMode, MotionVectorEncodingArg, ResizeAlgorithmArg};
 
 /// Top-level CLI arguments parsed by clap.
 #[derive(Parser, Debug)]
@@ -39,6 +39,12 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub quiet: bool,
     /// Progress output mode.
+    ///
+    /// `json` writes one JSON object per stderr line, errors included. These
+    /// exceptions stay plain text: invalid command-line arguments, an error
+    /// loading the config file when only that file sets `json`, the warning
+    /// about an invalid `RUST_LOG`, and warnings that GPU drivers print
+    /// themselves, which `--flow-engine cpu` avoids.
     #[arg(long, value_enum)]
     pub progress: Option<ProgressArg>,
     /// Desired output frame count.
@@ -116,6 +122,12 @@ pub struct ConvertArgs {
     /// Keep source tail behavior untrimmed.
     #[arg(long = "no-trim-tail")]
     pub no_trim_tail: bool,
+    /// Where optical flow runs. GPU and CPU motion atlas bytes usually agree to
+    /// ±1, but can differ by much more where the image does not determine the
+    /// motion, such as along stripes or a straight edge. `cpu` output is
+    /// reproducible across machines with different GPUs.
+    #[arg(long, value_enum)]
+    pub flow_engine: Option<FlowEngineArg>,
 }
 
 /// Progress output mode for the `--progress` flag.

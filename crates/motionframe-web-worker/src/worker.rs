@@ -1,7 +1,10 @@
 //! Worker entry: handles incoming messages from main thread.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
+use motionframe_engine::flow::FlowEngine;
 use motionframe_engine::pipeline::run::run_pipeline;
 use motionframe_engine::pipeline::Progress;
 use wasm_bindgen::prelude::*;
@@ -13,10 +16,13 @@ use motionframe_engine::io::{decode_image_from_bytes, slice_atlas, InMemoryFrame
 use crate::protocol::{CmdToWorker, DoneMeta, EncodedFrameMsg, MsgFromWorker, PackModeMsg};
 use crate::streaming::{EncodedFrame, StreamingFrames};
 
+/// Cancel flag. Set by the Cancel message; checked by the pipeline, also from
+/// the rayon pool's threads.
+static CANCEL_FLAG: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
+
 thread_local! {
-    /// Worker-local cancel flag. Set by Cancel message; checked by pipeline.
-    static CANCEL_FLAG: Cell<bool> = const { Cell::new(false) };
     /// Worker-local "currently-generating" flag for ignore-stale-message logic.
+    /// Only the worker's own thread reads it.
     static GENERATING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -47,14 +53,14 @@ pub fn handle_message(msg: JsValue) {
     };
     match cmd {
         CmdToWorker::Cancel => {
-            CANCEL_FLAG.with(|c| c.set(true));
+            CANCEL_FLAG.store(true, Ordering::SeqCst);
         }
         CmdToWorker::Generate { frames, options } => {
             if GENERATING.with(Cell::get) {
                 post(&MsgFromWorker::Error("already generating".to_string()));
                 return;
             }
-            CANCEL_FLAG.with(|c| c.set(false));
+            CANCEL_FLAG.store(false, Ordering::SeqCst);
             GENERATING.with(|g| g.set(true));
             spawn_local(async move {
                 let result = run_generate(frames, options).await;
@@ -85,6 +91,9 @@ async fn run_generate(
             bytes: f.bytes,
         })
         .collect();
+    // WebGPU when the browser grants a hardware adapter, else the CPU.
+    // Detected per generate: dropping the engine destroys its device.
+    let engine = FlowEngine::detect().await;
 
     // Atlas mode: single sprite-sheet image → slice into tiles → InMemoryFrames.
     // Sequence mode: keep the existing streaming (lazy LRU) path.
@@ -107,9 +116,8 @@ async fn run_generate(
         let progress_fn = |p: Progress| {
             post(&MsgFromWorker::Progress(p));
         };
-        let cancel_fn = || CANCEL_FLAG.with(Cell::get);
 
-        let result = run_pipeline(&source, &options, &progress_fn, &cancel_fn);
+        let result = run_pipeline(&source, &options, &engine, &progress_fn, &CANCEL_FLAG).await;
 
         return match result {
             Ok(encode_result) => {
@@ -129,9 +137,8 @@ async fn run_generate(
     let progress_fn = |p: Progress| {
         post(&MsgFromWorker::Progress(p));
     };
-    let cancel_fn = || CANCEL_FLAG.with(Cell::get);
 
-    let result = run_pipeline(&source, &options, &progress_fn, &cancel_fn);
+    let result = run_pipeline(&source, &options, &engine, &progress_fn, &CANCEL_FLAG).await;
 
     match result {
         Ok(encode_result) => {

@@ -23,18 +23,18 @@ pub struct PolyImage {
 /// Precomputed 1D kernels for polynomial expansion.
 /// Computed in f64, stored as f32 for application.
 // Based on OpenCV's optflowgf.cpp: FarnebackPrepareGaussian
-struct PolyKernels {
+pub(crate) struct PolyKernels {
     /// Gaussian weights kernel (size = 2*n+1)
-    g: Vec<f32>,
+    pub g: Vec<f32>,
     /// x * Gaussian kernel
-    xg: Vec<f32>,
+    pub xg: Vec<f32>,
     /// x² * Gaussian kernel
-    xxg: Vec<f32>,
+    pub xxg: Vec<f32>,
     /// Inverse of Gram matrix diagonal entries needed for coefficient extraction
-    ig11: f64,
-    ig03: f64,
-    ig33: f64,
-    ig55: f64,
+    pub ig11: f64,
+    pub ig03: f64,
+    pub ig33: f64,
+    pub ig55: f64,
 }
 
 /// Compute polynomial expansion kernels from (`poly_n`, `poly_sigma`).
@@ -42,7 +42,7 @@ struct PolyKernels {
 // Based on OpenCV's optflowgf.cpp: FarnebackPrepareGaussian
 // allow(cast_possible_wrap): poly_n is typically 5 or 7, always fits i32
 #[allow(clippy::cast_possible_wrap)]
-fn prepare_kernels(poly_n: u32, poly_sigma: f32) -> PolyKernels {
+pub(crate) fn prepare_kernels(poly_n: u32, poly_sigma: f32) -> PolyKernels {
     let n = poly_n as i32;
     let sigma = f64::from(poly_sigma);
     let size = 2 * n + 1;

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use motionframe_desktop::cli::args::{ConvertArgs, ProgressArg};
 use motionframe_desktop::cli::config::{
-    CliConfig, LayoutMode, MotionVectorEncodingArg, ProgressMode, ResizeAlgorithmArg,
+    CliConfig, FlowEngineArg, LayoutMode, MotionVectorEncodingArg, ProgressMode, ResizeAlgorithmArg,
 };
 use motionframe_desktop::cli::job::{ConvertJob, SourceKind};
 
@@ -51,6 +51,7 @@ const fn empty_args() -> ConvertArgs {
         input_atlas_rows: None,
         trim_tail_flag: false,
         no_trim_tail: false,
+        flow_engine: None,
     }
 }
 
@@ -74,6 +75,7 @@ halve_motion_vector = false
 temporal_smoothing = 0.0
 extrude = 0
 resize_algorithm = "cubic"
+flow_engine = "cpu"
 progress = "plain"
 "#,
     )
@@ -88,6 +90,7 @@ progress = "plain"
         Some(MotionVectorEncodingArg::Staggered)
     );
     assert_eq!(cfg.resize_algorithm, Some(ResizeAlgorithmArg::Cubic));
+    assert_eq!(cfg.flow_engine, Some(FlowEngineArg::Cpu));
 }
 
 #[test]
@@ -114,6 +117,7 @@ fn cli_flags_override_config() {
         input_atlas_cols: None,
         input_atlas_rows: None,
         trim_tail: Some(false),
+        flow_engine: Some(FlowEngineArg::Auto),
         progress: Some(ProgressMode::Plain),
     };
     let mut args = empty_args();
@@ -121,6 +125,7 @@ fn cli_flags_override_config() {
     args.output_count = Some(64);
     args.overwrite = true;
     args.progress = Some(ProgressArg::Json);
+    args.flow_engine = Some(FlowEngineArg::Cpu);
 
     let merged = cfg.merge_args(&args).expect("merge config and args");
 
@@ -128,6 +133,7 @@ fn cli_flags_override_config() {
     assert_eq!(merged.output_count, Some(64));
     assert_eq!(merged.overwrite, Some(true));
     assert_eq!(merged.progress, Some(ProgressMode::Json));
+    assert_eq!(merged.flow_engine, Some(FlowEngineArg::Cpu));
     assert_eq!(merged.output, Some(PathBuf::from("out-config")));
 }
 
@@ -217,6 +223,7 @@ fn minimal_directory_job_uses_auto_layout_defaults() {
     assert_eq!(job.options.tile_pixel_width, 128);
     assert_eq!(job.options.frame_skip, 0);
     assert_eq!(job.options.output_atlas_max_dim, 8192);
+    assert_eq!(job.flow_engine, FlowEngineArg::Auto);
 }
 
 // --- Post-load resolution tests ---

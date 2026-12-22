@@ -1,6 +1,7 @@
 //! Atlas-mode and sequence-mode produce identical outputs when the atlas
 //! tiles equal the sequence frames.
 
+use motionframe_engine::flow::FlowEngine;
 use motionframe_engine::io::{slice_atlas, InMemoryFrames};
 use motionframe_engine::pipeline::run::run_pipeline;
 use motionframe_engine::pipeline::{GenerateOptions, ImageRgba8, Progress};
@@ -86,13 +87,27 @@ fn atlas_mode_matches_sequence_mode() {
     };
 
     let progress = |_: Progress| {};
-    let cancel = || false;
+    let cancel = std::sync::Arc::default();
 
     let src_seq = InMemoryFrames::new(frames).unwrap();
-    let r_seq = run_pipeline(&src_seq, &opts, &progress, &cancel).expect("sequence run");
+    let r_seq = pollster::block_on(run_pipeline(
+        &src_seq,
+        &opts,
+        &FlowEngine::Cpu,
+        &progress,
+        &cancel,
+    ))
+    .expect("sequence run");
 
     let src_atlas = InMemoryFrames::new(tiles).unwrap();
-    let r_atlas = run_pipeline(&src_atlas, &opts, &progress, &cancel).expect("atlas run");
+    let r_atlas = pollster::block_on(run_pipeline(
+        &src_atlas,
+        &opts,
+        &FlowEngine::Cpu,
+        &progress,
+        &cancel,
+    ))
+    .expect("atlas run");
 
     assert_eq!(r_seq.color_atlas.data, r_atlas.color_atlas.data);
     assert_eq!(r_seq.motion_atlas.data, r_atlas.motion_atlas.data);

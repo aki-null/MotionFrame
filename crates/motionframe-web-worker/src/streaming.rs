@@ -23,8 +23,9 @@ pub struct EncodedFrame {
 pub struct StreamingFrames {
     encoded: Vec<EncodedFrame>,
     dims: (u32, u32),
-    // Mutex required by FrameSource: Send + Sync. Single-threaded in practice
-    // (wasm32 worker), so contention is zero. Recover from poisoning gracefully.
+    // Mutex required by FrameSource: Send + Sync. `run_pipeline` fetches
+    // frames from rayon threads at once; `get` holds the lock only for cache
+    // bookkeeping, never across a decode. Recover from poisoning gracefully.
     cache: Mutex<LruCache<usize, Arc<ImageRgba8>>>,
 }
 

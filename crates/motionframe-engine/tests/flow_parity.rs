@@ -570,3 +570,85 @@ fn find_max_epe_pixel() {
     eprintln!("Total pixels with EPE > 0.4: {count}");
     assert_eq!(count, 0, "pair (10,11): pixels with EPE > 0.4");
 }
+
+/// The GPU adapter, or `None` with a printed reason when there is none
+/// (CI runners have no GPU).
+#[cfg(feature = "gpu")]
+fn gpu_or_skip(test: &str) -> Option<motionframe_engine::flow::gpu::GpuFlow> {
+    match pollster::block_on(motionframe_engine::flow::gpu::GpuFlow::new()) {
+        Ok(gpu) => {
+            eprintln!("{test}: GPU adapter {}", gpu.adapter());
+            Some(gpu)
+        }
+        Err(e) => {
+            eprintln!("{test}: skipped, no GPU adapter ({e})");
+            None
+        }
+    }
+}
+
+/// GPU flow must meet the same `OpenCV` bounds as the CPU flow, in both
+/// directions of the pair.
+#[cfg(feature = "gpu")]
+fn gpu_parity(test: &str, params: &FarnebackParams, fixture: fn(u32, u32) -> PathBuf) {
+    let Some(gpu) = gpu_or_skip(test) else {
+        return;
+    };
+    let pairs = [(1, 2), (10, 11), (25, 26), (40, 41), (60, 61)];
+    let mut failures = Vec::new();
+    for (a, b) in pairs {
+        let frames = [load_and_prepare(a), load_and_prepare(b)];
+        let flows = pollster::block_on(gpu.pair_flows(&frames, &[(0, 1)], params))
+            .unwrap_or_else(|e| panic!("{test}: GPU flow failed: {e}"));
+        let (fwd, bwd) = &flows[0];
+
+        let expected = read_flo(&fixture(a, b));
+        let (mean_epe, max_epe) = compute_epe(fwd, &expected);
+        let cpu_fwd = farneback(&frames[0], &frames[1], params);
+        let (cpu_mean, cpu_max) = compute_epe(&cpu_fwd, &expected);
+        let (vs_cpu_mean, vs_cpu_max) = compute_epe(fwd, &cpu_fwd);
+        let cpu_bwd = farneback(&frames[1], &frames[0], params);
+        let (bwd_mean, bwd_max) = compute_epe(bwd, &cpu_bwd);
+        eprintln!(
+            "{test} ({a},{b}): GPU vs OpenCV mean {mean_epe:.6} max {max_epe:.6} \
+             | CPU vs OpenCV mean {cpu_mean:.6} max {cpu_max:.6} \
+             | GPU vs CPU fwd mean {vs_cpu_mean:.6} max {vs_cpu_max:.6} \
+             bwd mean {bwd_mean:.6} max {bwd_max:.6}"
+        );
+        if mean_epe > 0.1 {
+            failures.push(format!("pair ({a},{b}): mean EPE {mean_epe:.4} > 0.1"));
+        }
+        if max_epe > 0.5 {
+            failures.push(format!("pair ({a},{b}): max EPE {max_epe:.4} > 0.5"));
+        }
+        // The backward job has no OpenCV fixture; hold it to the CPU instead.
+        if bwd_max > 0.5 {
+            failures.push(format!("pair ({b},{a}): max EPE vs CPU {bwd_max:.4} > 0.5"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{test} failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_farneback_parity_explosion00() {
+    let params = FarnebackParams {
+        use_gaussian: false,
+        ..FarnebackParams::default()
+    };
+    gpu_parity("gpu_box", &params, fixture_path);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_farneback_parity_explosion00_gaussian() {
+    let params = FarnebackParams {
+        use_gaussian: true,
+        ..FarnebackParams::default()
+    };
+    gpu_parity("gpu_gauss", &params, fixture_path_gauss);
+}

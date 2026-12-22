@@ -1,12 +1,11 @@
 //! End-to-end pipeline: frames → atlas pair.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use crate::flow::engine::FlowEngine;
 use crate::io::tga::premultiply_alpha;
-use crate::pipeline::analyze::{
-    build_tail_flow_from_plan, clip_flow_linf, plan_batches, process_batch_slice_with_progress,
-    update_max_strength,
-};
+use crate::pipeline::analyze::{clip_flow_linf, compute_flows, plan_batches, update_max_strength};
 use crate::pipeline::atlas::{blit_extrude, resize_nyquist};
 use crate::pipeline::encode::{encode_r8g8_remap, encode_sidefx_labs};
 use crate::pipeline::pack::{flat_pack, stagger_pack};
@@ -108,45 +107,24 @@ fn selected_input_prefix_len(
     (last_frame_idx + 1).min(n_frames)
 }
 
-fn flow_progress_report_stride(total_batches: usize) -> usize {
-    total_batches.div_ceil(64).max(1)
-}
-
-fn should_report_flow_progress(
-    done: usize,
-    total_batches: usize,
-    report_stride: usize,
-    highest_reported: &AtomicUsize,
-) -> bool {
-    if !(done.is_multiple_of(report_stride) || done == total_batches) {
-        return false;
-    }
-
-    let mut current = highest_reported.load(Ordering::Relaxed);
-    while done > current {
-        match highest_reported.compare_exchange_weak(
-            current,
-            done,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => current = actual,
-        }
-    }
-    false
-}
-
 /// Run the full pipeline: frames → color atlas + motion atlas.
+///
+/// Optical flow runs on `engine`; everything else runs on the CPU. The future
+/// never blocks on the GPU or on the CPU's flow pass, so it can be driven by a
+/// browser event loop, which may set `cancel` meanwhile. Native callers drive
+/// it with `pollster::block_on`.
 // allow(too_many_lines): pipeline orchestration is a single sequential workflow;
 //   splitting would scatter the stage ordering across many functions
-#[allow(clippy::too_many_lines)]
-pub fn run_pipeline(
+// allow(future_not_send): GPU handles are `!Send` on wasm; one thread drives this.
+#[allow(clippy::too_many_lines, clippy::future_not_send)]
+pub async fn run_pipeline(
     frames: &dyn crate::io::FrameSource,
     opts: &GenerateOptions,
+    engine: &FlowEngine,
     progress: &(dyn Fn(Progress) + Sync),
-    cancel: &(dyn Fn() -> bool + Sync),
+    cancel: &Arc<AtomicBool>,
 ) -> Result<EncodeResult, PipelineError> {
+    let cancelled = || cancel.load(Ordering::Relaxed);
     // 1. Validate: need >= 2 frames
     if frames.len() < 2 {
         return Err(PipelineError::TooFewFrames(frames.len()));
@@ -168,20 +146,33 @@ pub fn run_pipeline(
         name: "Premultiplying frames".to_string(),
         fraction: 0.0,
     });
-    if cancel() {
+    if cancelled() {
         return Err(PipelineError::Cancelled);
     }
 
-    let materialized: Vec<std::sync::Arc<ImageRgba8>> = (0..frames.len())
-        .map(|i| frames.get(i))
+    // Fetched in parallel: a streaming source decodes here. Collecting every
+    // result before the `?` reports the first failing frame by index, not
+    // whichever thread failed first. A cancel skips the frames not started.
+    let Some(fetched) = (0..frames.len())
+        .into_par_iter()
+        .map(|i| (!cancelled()).then(|| frames.get(i)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Err(PipelineError::Cancelled);
+    };
+    let materialized: Vec<std::sync::Arc<ImageRgba8>> = fetched
+        .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| PipelineError::Other(format!("frame source: {e}")))?;
 
     let premul_counter = AtomicUsize::new(0);
     let total_frames_count = materialized.len();
-    let premul_frames: Vec<ImageRgba8> = materialized
+    let Some(premul_frames) = materialized
         .par_iter()
         .map(|f| {
+            if cancelled() {
+                return None;
+            }
             let img = premultiply_alpha(f.as_ref());
             let done = premul_counter.fetch_add(1, Ordering::Relaxed) + 1;
             if done.is_multiple_of(8) || done == total_frames_count {
@@ -190,9 +181,12 @@ pub fn run_pipeline(
                     fraction: done as f32 / total_frames_count as f32 * 0.1,
                 });
             }
-            img
+            Some(img)
         })
-        .collect();
+        .collect::<Option<Vec<ImageRgba8>>>()
+    else {
+        return Err(PipelineError::Cancelled);
+    };
 
     // 3. Convert to grayscale (BT.601 via `OpenCV`-compatible fixed-point) — parallelized
     let mut gray_frames: Vec<ImageF32> = premul_frames.par_iter().map(rgba_to_gray_f32).collect();
@@ -216,6 +210,10 @@ pub fn run_pipeline(
     // Batch loop terminates naturally when frame_idx >= len(frames)
     let frames_needed = selected_input_prefix_len(gray_frames.len(), total_output_frames, opts);
 
+    if cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
+
     // 6. Build color atlas. The atlas can be stored straight or premultiplied
     // depending on opts; flow analysis above already used the premultiplied
     // copy so transparent pixels contribute zero gradient regardless.
@@ -238,6 +236,10 @@ pub fn run_pipeline(
         opts.resize_algorithm,
     );
 
+    if cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
+
     // 6a. Lift low-contrast material above Farneback's fixed regularization
     // gate. One gain for the whole sequence — a per-frame gain would make the
     // frames incomparable and corrupt the flow. Resolves to 1.0 (a no-op) for
@@ -245,59 +247,41 @@ pub fn run_pipeline(
     //
     // Measured over the prefix the flow stage actually reads, not the full
     // decode: trailing frames that no batch touches would otherwise skew the
-    // gain. Applied to the whole vector regardless — the tail is unused, and
-    // scaling it keeps every frame on one common scale.
-    let analysis_gain =
-        crate::flow::contrast::analysis_gain(&gray_frames[..frames_needed], &opts.farneback);
+    // gain. The flow stage shares the prefix with the rayon pool.
+    gray_frames.truncate(frames_needed);
+    let analysis_gain = crate::flow::contrast::analysis_gain(&gray_frames, &opts.farneback);
     crate::flow::contrast::apply_gain(&mut gray_frames, analysis_gain);
-    let gray_frames = gray_frames;
+    let gray_frames: Arc<[ImageF32]> = gray_frames.into();
 
     // 7. Build motion vectors (only for the frames used in the atlas).
-    // Farneback dominates the wall clock. Progress reports are throttled from
-    // batch completion counters so Rayon still sees one full parallel batch.
-    // Stage owns 10% → 85%.
+    // Farneback dominates the wall clock. `compute_flows` throttles its
+    // progress reports so Rayon still sees one full parallel batch.
+    // Stage owns 10% → 85%. The engine decides CPU or GPU.
     progress(Progress::Stage {
         name: "Computing flow".to_string(),
         fraction: 0.1,
     });
-    if cancel() {
+    if cancelled() {
         return Err(PipelineError::Cancelled);
     }
 
     let plan = plan_batches(frames_needed, opts);
-    let total_units = plan.batches.len() + 1; // batches + tail
-    let completed_batches = AtomicUsize::new(0);
-    let highest_reported = AtomicUsize::new(0);
-    let report_stride = flow_progress_report_stride(plan.batches.len());
-    let flow_progress = || {
-        let done = completed_batches.fetch_add(1, Ordering::Relaxed) + 1;
-        if should_report_flow_progress(done, plan.batches.len(), report_stride, &highest_reported) {
-            progress(Progress::Stage {
-                name: "Computing flow".to_string(),
-                fraction: 0.75f32.mul_add(done as f32 / total_units as f32, 0.1),
-            });
-        }
+    let flow_progress = |stage: f32| {
+        progress(Progress::Stage {
+            name: "Computing flow".to_string(),
+            fraction: 0.75f32.mul_add(stage, 0.1),
+        });
     };
-    let mut flows: Vec<Flow> = process_batch_slice_with_progress(
-        &plan.batches,
-        &gray_frames[..frames_needed],
-        opts,
-        &|| !cancel(),
-        &flow_progress,
-    );
-    if cancel() {
+    let Some(mut flows) =
+        compute_flows(engine, &plan, gray_frames, opts, cancel, &flow_progress).await
+    else {
         return Err(PipelineError::Cancelled);
-    }
-    flows.push(build_tail_flow_from_plan(
-        &plan,
-        &gray_frames[..frames_needed],
-        opts,
-    ));
+    };
     progress(Progress::Stage {
         name: "Computing flow".to_string(),
         fraction: 0.85,
     });
-    if cancel() {
+    if cancelled() {
         return Err(PipelineError::Cancelled);
     }
 
@@ -308,7 +292,8 @@ pub fn run_pipeline(
     let flow_count = flows.len();
 
     // 8a. Per-flow clip. The `1.0` is in NORMALIZED units (post `normalize_flow`
-    // in process_batch_slice / build_tail_flow: dx/=width, dy/=height), not
+    // in process_batch_slice_with_progress, build_tail_flow_from_plan, and the
+    // GPU path's `Integrator::push`: dx/=width, dy/=height), not
     // pixels — i.e. cap displacement at 100% of the image dimension per output
     // pair. Sanity bound for flow blow-ups, not a quality knob; for typical
     // motion (a few px on ~hundreds-of-px frames) this is a no-op.
@@ -318,7 +303,7 @@ pub fn run_pipeline(
             name: "Post-processing flow".to_string(),
             fraction: 0.05f32.mul_add((i + 1) as f32 / flow_count as f32, 0.85),
         });
-        if cancel() {
+        if cancelled() {
             return Err(PipelineError::Cancelled);
         }
     }
@@ -334,7 +319,7 @@ pub fn run_pipeline(
             name: "Smoothing motion vectors".to_string(),
             fraction: 0.91,
         });
-        if cancel() {
+        if cancelled() {
             return Err(PipelineError::Cancelled);
         }
     }
@@ -350,7 +335,7 @@ pub fn run_pipeline(
         name: "Building atlases".to_string(),
         fraction: 0.92,
     });
-    if cancel() {
+    if cancelled() {
         return Err(PipelineError::Cancelled);
     }
     let motion_vector_width = if opts.halve_motion_vector {
@@ -379,7 +364,7 @@ pub fn run_pipeline(
         name: "Encoding".to_string(),
         fraction: 0.97,
     });
-    if cancel() {
+    if cancelled() {
         return Err(PipelineError::Cancelled);
     }
     let (packed_motion, pack_mode) = if opts.stagger_pack {
@@ -420,7 +405,7 @@ pub fn run_pipeline(
 /// prevents opaque black/gray (e.g. smoke) from aliasing against transparent
 /// regions in Farneback's polynomial expansion.
 /// Base luma uses BT.601 fixed-point on the premultiplied RGB.
-fn rgba_to_gray_f32(img: &ImageRgba8) -> ImageF32 {
+pub(crate) fn rgba_to_gray_f32(img: &ImageRgba8) -> ImageF32 {
     let mut result = ImageF32::zeros(img.width, img.height);
     for (i, chunk) in img.data.chunks_exact(4).enumerate() {
         let r = u32::from(chunk[0]);
@@ -1026,9 +1011,15 @@ mod tests {
             ..Default::default()
         };
         let progress = |_p: Progress| {};
-        let cancel = || false;
+        let cancel = Arc::default();
 
-        let Err(err) = run_pipeline(&source, &opts, &progress, &cancel) else {
+        let Err(err) = pollster::block_on(run_pipeline(
+            &source,
+            &opts,
+            &FlowEngine::Cpu,
+            &progress,
+            &cancel,
+        )) else {
             panic!("expected atlas overflow");
         };
 
@@ -1041,26 +1032,87 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn flow_progress_report_stride_keeps_small_sequences_granular() {
-        assert_eq!(flow_progress_report_stride(0), 1);
-        assert_eq!(flow_progress_report_stride(1), 1);
-        assert_eq!(flow_progress_report_stride(64), 1);
+    /// Counts the frames fetched and cancels at the first fetch if asked to.
+    struct CancellingSource {
+        frame: Arc<ImageRgba8>,
+        fetched: AtomicUsize,
+        cancel_at_first_fetch: Option<Arc<AtomicBool>>,
+    }
+
+    impl crate::io::FrameSource for CancellingSource {
+        fn len(&self) -> usize {
+            64
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            (self.frame.width, self.frame.height)
+        }
+
+        fn get(&self, _: usize) -> Result<Arc<ImageRgba8>, crate::io::FrameSourceError> {
+            self.fetched.fetch_add(1, Ordering::SeqCst);
+            if let Some(cancel) = &self.cancel_at_first_fetch {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            Ok(Arc::clone(&self.frame))
+        }
+    }
+
+    /// Run on a one-thread pool, so nothing else is in flight at the cancel.
+    fn run_cancelled(
+        source: &CancellingSource,
+        progress: &(dyn Fn(Progress) + Sync),
+        cancel: &Arc<AtomicBool>,
+    ) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("test thread pool");
+        let opts = GenerateOptions {
+            tile_pixel_width: 16,
+            ..GenerateOptions::default()
+        };
+        let result = pool.install(|| {
+            pollster::block_on(run_pipeline(
+                source,
+                &opts,
+                &FlowEngine::Cpu,
+                progress,
+                cancel,
+            ))
+        });
+        assert!(matches!(result, Err(PipelineError::Cancelled)));
     }
 
     #[test]
-    fn flow_progress_report_stride_caps_large_sequence_reports() {
-        assert_eq!(flow_progress_report_stride(65), 2);
-        assert_eq!(flow_progress_report_stride(128), 2);
-        assert_eq!(flow_progress_report_stride(129), 3);
+    fn cancel_during_decode_skips_the_remaining_frames() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let source = CancellingSource {
+            frame: Arc::new(ImageRgba8::zeros(16, 16)),
+            fetched: AtomicUsize::new(0),
+            cancel_at_first_fetch: Some(Arc::clone(&cancel)),
+        };
+        run_cancelled(&source, &|_| {}, &cancel);
+        assert_eq!(source.fetched.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn flow_progress_report_suppresses_out_of_order_lower_counts() {
-        let highest_reported = AtomicUsize::new(0);
-
-        assert!(should_report_flow_progress(128, 128, 64, &highest_reported));
-        assert!(!should_report_flow_progress(64, 128, 64, &highest_reported));
+    fn cancel_during_premultiply_skips_the_remaining_frames() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let source = CancellingSource {
+            frame: Arc::new(ImageRgba8::zeros(16, 16)),
+            fetched: AtomicUsize::new(0),
+            cancel_at_first_fetch: None,
+        };
+        let reports = AtomicUsize::new(0);
+        // Report 1 starts the stage; report 2 comes after eight frames.
+        let progress = |_| {
+            if reports.fetch_add(1, Ordering::SeqCst) == 1 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        run_cancelled(&source, &progress, &cancel);
+        assert_eq!(source.fetched.load(Ordering::SeqCst), 64);
+        assert_eq!(reports.load(Ordering::SeqCst), 2);
     }
 
     #[test]

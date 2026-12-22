@@ -1,8 +1,6 @@
-//! Validates that the preview WGSL shader parses and validates correctly.
+//! Validates that the WGSL shaders parse and validate. Runs without a GPU.
 
-#[test]
-fn preview_shader_compiles() {
-    let src = include_str!("../src/preview/shader.wgsl");
+fn validate(src: &str) {
     let mut frontend = naga::front::wgsl::Frontend::new();
     let module = frontend.parse(src).expect("WGSL parse failed");
     let mut validator = naga::valid::Validator::new(
@@ -10,4 +8,14 @@ fn preview_shader_compiles() {
         naga::valid::Capabilities::all(),
     );
     validator.validate(&module).expect("WGSL validation failed");
+}
+
+#[test]
+fn preview_shader_compiles() {
+    validate(include_str!("../src/preview/shader.wgsl"));
+}
+
+#[test]
+fn farneback_shader_compiles() {
+    validate(include_str!("../src/flow/gpu/farneback.wgsl"));
 }

@@ -4,11 +4,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 
+use motionframe_engine::flow::FlowEngine;
 use motionframe_engine::io::{sequence, slice_atlas, InMemoryFrames};
 use motionframe_engine::pipeline::run::run_pipeline;
 use motionframe_engine::pipeline::{GenerateOptions, ImageRgba8, PipelineError, Progress};
 use motionframe_ui::i18n::{fmt, t, Key, Lang};
 use motionframe_ui::platform::{EncodedFrame, GenerationEvent, Platform};
+use rayon::prelude::*;
 
 use crate::locale;
 
@@ -117,15 +119,27 @@ impl DesktopPlatform {
                         .map_err(|e| PipelineError::DecodeFailed(path, e))?;
                     slice_atlas(&src, cols, rows)?
                 } else {
-                    let mut v: Vec<ImageRgba8> = Vec::with_capacity(frames.len());
-                    for ef in &frames {
-                        let path = std::path::PathBuf::from(&ef.name);
-                        match motionframe_engine::io::decode_image_from_bytes(&ef.name, &ef.bytes) {
-                            Ok(img) => v.push(img),
-                            Err(e) => return Err(PipelineError::DecodeFailed(path, e)),
-                        }
-                    }
-                    v
+                    // Decoded in parallel. Collecting every result before the
+                    // `?` reports the first failing frame by index, not
+                    // whichever thread failed first. A cancel skips the frames
+                    // not started.
+                    frames
+                        .par_iter()
+                        .map(|ef| {
+                            if cancel_for_worker.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let decoded = motionframe_engine::io::decode_image_from_bytes(
+                                &ef.name, &ef.bytes,
+                            );
+                            Some(decoded.map_err(|e| {
+                                PipelineError::DecodeFailed(std::path::PathBuf::from(&ef.name), e)
+                            }))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or(PipelineError::Cancelled)?
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()?
                 };
                 let source = InMemoryFrames::new(decoded)
                     .map_err(|e| PipelineError::Other(format!("frame source: {e}")))?;
@@ -136,8 +150,11 @@ impl DesktopPlatform {
                         .unwrap()
                         .send(GenerationEvent::Progress(p));
                 };
-                let cancel_fn = || cancel_for_worker.load(Ordering::Relaxed);
-                run_pipeline(&source, &opts, &progress_fn, &cancel_fn)
+                // Detected per generate: dropping the engine releases the GPU.
+                pollster::block_on(async {
+                    let engine = FlowEngine::detect().await;
+                    run_pipeline(&source, &opts, &engine, &progress_fn, &cancel_for_worker).await
+                })
             }));
             let event = match result {
                 Ok(Ok(encode_result)) => GenerationEvent::Done(encode_result),
