@@ -19,7 +19,8 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            os: ubuntu-latest
+            # Pinned: a newer image can make the binary require a newer glibc.
+            os: ubuntu-24.04
             archive: motionframe-linux-x86_64.tar.gz
             binary: target/release/motionframe
           - name: windows-x86_64
