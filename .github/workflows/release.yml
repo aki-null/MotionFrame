@@ -3,6 +3,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Builds, signs, and notarizes without creating a release.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -60,7 +62,7 @@ jobs:
 
   build-macos:
     name: build-macos (universal)
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -68,7 +70,35 @@ jobs:
           toolchain: 1.100.1
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - name: Build universal .app and .dmg
+      - run: cargo build -p motionframe-desktop --release --target aarch64-apple-darwin
+      - run: cargo build -p motionframe-desktop --release --target x86_64-apple-darwin
+      - name: Import signing credentials
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -f pkcs12 \
+            -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/cert.p12"
+          security find-identity -v -p codesigning "$keychain"
+      - name: Package, sign, and notarize
+        env:
+          SKIP_BUILD: "1"
+          SIGN_IDENTITY: "Developer ID Application: Akihiro Noguchi (T9B3M4CDTZ)"
+          NOTARY_KEY: ${{ runner.temp }}/notary.p8
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: bash scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -77,6 +107,7 @@ jobs:
           if-no-files-found: error
 
   github-release:
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     needs: [build-release, build-macos]
     steps:
